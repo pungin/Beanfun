@@ -57,6 +57,48 @@ async fn tw_session_key_extracted_from_redirect_url() {
 }
 
 #[tokio::test]
+async fn tw_stops_before_login_index_and_does_not_load_the_form_twice() {
+    let server = MockServer::start().await;
+    Mock::given(path("/beanfun_block/bflogin/default.aspx"))
+        .respond_with(
+            ResponseTemplate::new(302).append_header("Location", "/checkin.aspx?skey=initial"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/checkin.aspx"))
+        .respond_with(
+            ResponseTemplate::new(302).append_header("Location", "/Login/Index?pSKey=final"),
+        )
+        .mount(&server)
+        .await;
+    let client = client_for_mock(&server, LoginRegion::TW);
+    assert_eq!(get_session_key(&client).await.unwrap(), "final");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn tw_does_not_follow_untrusted_or_blocked_checkin_redirects() {
+    for target in [
+        "/TW/BlockIPMessage.htm?skey=ignored",
+        "/ErrorHandler?next=/Login/Index?pSKey=ignored",
+        "http://auth.games.gamania.com/checkin.aspx?skey=ignored",
+        "https://auth.games.gamania.com.evil.example/checkin.aspx?skey=ignored",
+        "//example.org/Login/Index?pSKey=ignored",
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).append_header("Location", target))
+            .mount(&server)
+            .await;
+        let client = client_for_mock(&server, LoginRegion::TW);
+        let err = get_session_key(&client).await.unwrap_err();
+        assert!(matches!(err, LoginError::InvalidUrl(_)));
+        assert!(!err.to_string().contains("ignored"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn tw_missing_key_in_final_url_returns_missing_session_key() {
     let server = MockServer::start().await;
     // No redirect, no pSKey anywhere — we simulate a broken portal page.

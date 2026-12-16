@@ -68,7 +68,7 @@ const ok = <T>(data: T): Promise<Result<T, CommandError>> => Promise.resolve({ s
 const err = (error: CommandError): Promise<Result<never, CommandError>> =>
   Promise.resolve({ status: 'error', error })
 
-const ALLOWED_URL = 'https://tw.beanfun.com/member/forgot_pwd.aspx'
+const ALLOWED_URL = 'https://tw.games.gamania.com/member/forgot_pwd.aspx'
 const DISALLOWED_URL = 'https://event.beanfun.com/customerservice/PluginReporting/PlayerReport.aspx'
 
 /**
@@ -112,7 +112,7 @@ describe('useInAppBrowser', () => {
 
   it('routes allowed-host URL through openInAppBrowser without fallback or toast', async () => {
     /*
-     * The `tw.beanfun.com` host is inside the backend
+     * The `tw.games.gamania.com` host is inside the backend
      * `web_browser::ALLOWED_HOSTS` allowlist, so the IPC must
      * resolve `ok` and the composable must NOT call `openUrl`
      * (no system-browser fallback) or surface any toast.

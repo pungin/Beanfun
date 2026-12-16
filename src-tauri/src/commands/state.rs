@@ -317,23 +317,10 @@ impl PendingQr {
 ///   │   └─ ServerMessage    → slot kept; return ServerMessage(msg)
 /// ```
 ///
-/// # Why the verify client is separate from the login client
-///
-/// P10.2 Q6 = A: login surfaces `auth.advance_check_required` and
-/// the frontend drives the verify flow in a **new** command chain
-/// — this prevents the login command from holding a plaintext
-/// password across the verify round-trips. Verify lives on its own
-/// [`BeanfunClient`] (per-flow cookie jar); retrying the login
-/// after verify completes mints yet another client (clean cookie
-/// jar), which the server accepts because the AdvanceCheck pass
-/// is tracked server-side by IP/device fingerprint, not by client
-/// cookies.
+/// TW shares the pending regular login's cookie jar. HK challenges
+/// retain the legacy identity endpoint and independent verification jar.
 #[derive(Debug, Clone)]
 pub struct PendingVerify {
-    /// [`BeanfunClient`] dedicated to the verify flow. Always TW
-    /// endpoints because AdvanceCheck.aspx lives on the TW
-    /// `newlogin` host regardless of the upstream login region
-    /// (see `services::beanfun::verify` module docs).
     pub client: BeanfunClient,
     /// Parsed AdvanceCheck page — the viewstate bundle + captcha
     /// id + form action the subsequent captcha / submit POSTs
@@ -387,7 +374,7 @@ impl PendingVerify {
 ///
 /// open_gamepass_window         (P12.1 D5b CP3)
 ///   ├─ read pending_gamepass (clone client + skey)
-///   ├─ build WebviewWindow at login.beanfun.com URL with pSKey
+///   ├─ build WebviewWindow at the TW login URL with pSKey
 ///   ├─ inject every cookie from client.cookie_store() into the
 ///   │   webview cookie store via Webview::set_cookie
 ///   ├─ on_navigation hook: every URL change → read

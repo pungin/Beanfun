@@ -29,11 +29,17 @@
 
 use reqwest::header;
 
-use super::{ensure_success, truncate_chars, BODY_LOG_PREVIEW_CHARS};
+use super::return_aspx::{follow_portal_redirects, fresh_token};
+use super::{ensure_success, portal_tokens};
 use crate::core::parser::{extract_hidden_inputs, HiddenInput};
 use crate::services::beanfun::{BeanfunClient, LoginError};
 
-/// GET the SendLogin page and return its hidden form payload.
+pub enum SendLoginOutcome {
+    Form(Vec<HiddenInput>),
+    Redirected { web_token: String },
+}
+
+/// GET the SendLogin page. Some sessions go directly to the portal.
 ///
 /// `accept` is the exact `Accept` header string the calling flow
 /// sends — TW Regular and QR pass different values; see module docs
@@ -46,35 +52,29 @@ pub async fn send_login(
     client: &BeanfunClient,
     index_url: &str,
     accept: &str,
-) -> Result<Vec<HiddenInput>, LoginError> {
+) -> Result<SendLoginOutcome, LoginError> {
     let url = client.login_url("Login/SendLogin")?;
 
+    let previous = portal_tokens(client);
     let resp = client
-        .http()
+        .http_no_redirect()
         .get(url)
         .header(header::ACCEPT, accept)
         .header(header::REFERER, index_url)
         .send()
         .await?;
 
+    if resp.status().is_redirection() {
+        follow_portal_redirects(client, resp).await?;
+        return Ok(SendLoginOutcome::Redirected {
+            web_token: fresh_token(client, &previous)?,
+        });
+    }
     ensure_success(&resp, "SendLogin")?;
     let body = client.bounded_text(resp).await?;
     let inputs = extract_hidden_inputs(&body);
     if inputs.is_empty() {
-        // Diagnostic: scraping zero hidden inputs usually means one of
-        // (a) upstream credential step silently failed and the server
-        // handed us an error / redirect page, (b) Beanfun served an
-        // anti-bot interstitial, or (c) the form markup shape changed.
-        // The bounded body preview gives the operator enough context
-        // to tell them apart without blowing up log volume. WPF's
-        // equivalent (`errmsg = "SendLoginNoFormData"`) is silent
-        // about the body, so this is a parity-superset.
-        tracing::warn!(
-            step = "SendLogin",
-            body_preview = %crate::core::redact::scrub(truncate_chars(&body, BODY_LOG_PREVIEW_CHARS)),
-            "SendLogin scrape returned 0 hidden inputs"
-        );
         return Err(LoginError::SendLoginNoFormData);
     }
-    Ok(inputs)
+    Ok(SendLoginOutcome::Form(inputs))
 }

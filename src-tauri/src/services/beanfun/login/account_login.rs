@@ -33,7 +33,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    apply_json_headers, deserialize_jtoken_to_string, ensure_success, message_demands_recaptcha,
+    deserialize_jtoken_to_string, ensure_success, login_post, message_demands_recaptcha,
     parse_step_json,
 };
 use crate::services::beanfun::{BeanfunClient, Credentials, LoginError};
@@ -144,12 +144,7 @@ pub async fn account_login(
     // from the real page's fetch is a bot-tell that bumps the reCAPTCHA score.
     // Build + serialize manually so the charset sticks.
     let body_bytes = serde_json::to_vec(&body).expect("AccountLoginRequest serializes");
-    let rb = apply_json_headers(client.http().post(url), verification_token, index_url)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/json; charset=utf-8",
-        )
-        .body(body_bytes);
+    let rb = login_post(client, url, verification_token, index_url).body(body_bytes);
     let resp = rb.send().await?;
 
     ensure_success(&resp, "AccountLogin")?;
@@ -188,8 +183,11 @@ pub async fn account_login(
     // `account_id` is non-secret; the captcha token itself is never logged.
     tracing::info!(
         step = "AccountLogin.Verdict",
-        result_code = parsed.result_code.as_deref().unwrap_or(""),
-        result = parsed.result.as_deref().unwrap_or(""),
+        result_code = parsed
+            .result_code
+            .as_deref()
+            .and_then(|v| v.parse::<i32>().ok()),
+        result = parsed.result.as_deref().and_then(|v| v.parse::<i32>().ok()),
         is_recaptcha_top = parsed.is_recaptcha,
         is_recaptcha_nested = parsed
             .result_data
@@ -197,7 +195,6 @@ pub async fn account_login(
             .map(|d| d.is_recaptcha)
             .unwrap_or(false),
         captcha_sent = !captcha.is_empty(),
-        message = %truncate_for_log(parsed.result_message.as_deref().unwrap_or("")),
         "AccountLogin server response classified"
     );
 
@@ -205,20 +202,19 @@ pub async fn account_login(
         return Ok(AccountLoginOutcome::RecaptchaRequired);
     }
 
-    classify_outcome(
+    let outcome = classify_outcome(
         parsed.result_code.as_deref().unwrap_or_default(),
         parsed.result.as_deref().unwrap_or_default(),
         parsed.result_message.unwrap_or_default(),
-    )
-    .map(|()| AccountLoginOutcome::Success)
-}
-
-/// Borrow at most ~120 chars of a server message for a log line (avoids
-/// dumping a full HTML error page; won't split a CJK codepoint).
-fn truncate_for_log(s: &str) -> &str {
-    match s.char_indices().nth(120) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
+    );
+    match outcome {
+        Err(LoginError::AdvanceCheckRequired { url: Some(target) }) => {
+            let url = crate::services::beanfun::verify::advance_url(client, Some(&target))?;
+            Err(LoginError::AdvanceCheckRequired {
+                url: Some(url.into()),
+            })
+        }
+        other => other.map(|()| AccountLoginOutcome::Success),
     }
 }
 
@@ -244,11 +240,18 @@ fn classify_outcome(
         // reject valid responses the server could start returning.
         ("1", _) => Ok(()),
         ("2", _) => {
-            // WPF L183-189: only keep the message as a URL when it
-            // starts with "http", otherwise fall through to advance
-            // check without URL. Anything else is silently dropped —
-            // preserving that quirk keeps logs clean of half-baked URLs.
-            let url = result_message.starts_with("http").then_some(result_message);
+            // Keep the structured URL separate from any display message
+            // or trailing error code. Never parse a formatted UI error.
+            let url = result_message
+                .split_whitespace()
+                .next()
+                .filter(|s| {
+                    let path = s.split('?').next().unwrap_or_default();
+                    path.contains('/')
+                        || path.eq_ignore_ascii_case("AdvanceCheck.aspx")
+                        || s.starts_with('?')
+                })
+                .map(str::to_owned);
             Err(LoginError::AdvanceCheckRequired { url })
         }
         _ => Err(LoginError::ServerMessage(result_message)),

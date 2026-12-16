@@ -16,7 +16,7 @@
 //! variable name (`loginHost`, L887-897) for two
 //! conceptually-different hosts:
 //!
-//! - **TW** routes step 2 through `tw.newlogin.beanfun.com` —
+//! - **TW** routes step 2 through `auth.games.gamania.com` —
 //!   our [`Endpoints::newlogin_base`](super::super::client::Endpoints::newlogin_base).
 //! - **HK** routes step 2 through `login.hk.beanfun.com` —
 //!   our [`Endpoints::login_base`](super::super::client::Endpoints::login_base).
@@ -125,7 +125,7 @@ pub async fn logout(client: &BeanfunClient) -> Result<(), LoginError> {
 
 /// Step 1 — `GET portal_base/generic_handlers/remove_bflogin_session.ashx`.
 ///
-/// WPF L898: tells the portal host (`tw.beanfun.com` /
+/// WPF L898: tells the portal host (`tw.games.gamania.com` /
 /// `bfweb.hk.beanfun.com`) to forget the bflogin session id stored
 /// against this user's cookies.
 async fn remove_bflogin_session(client: &BeanfunClient) -> Result<(), LoginError> {

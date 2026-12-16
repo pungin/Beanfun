@@ -31,7 +31,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    apply_json_headers, deserialize_jtoken_to_string, ensure_success, message_demands_recaptcha,
+    deserialize_jtoken_to_string, ensure_success, login_post, message_demands_recaptcha,
     parse_step_json,
 };
 use crate::services::beanfun::{BeanfunClient, LoginError};
@@ -60,8 +60,6 @@ struct CheckAccountTypeResponse {
     /// beanfun's success/failure code. `"1"` == success (the account check
     /// passed); anything else is a failure. Read via the shared JToken-style
     /// coercion because the server sends it as either an integer or a string.
-    /// Absent → treated as success (matches MapleLink's `.unwrap_or(1)`), so a
-    /// response-shape change never spuriously pops a widget.
     #[serde(
         rename = "ResultCode",
         default,
@@ -74,6 +72,14 @@ struct CheckAccountTypeResponse {
         deserialize_with = "deserialize_jtoken_to_string"
     )]
     message: Option<String>,
+    #[serde(
+        rename = "ResultMessage",
+        default,
+        deserialize_with = "deserialize_jtoken_to_string"
+    )]
+    result_message: Option<String>,
+    #[serde(rename = "IsRecaptcha", default)]
+    is_recaptcha: bool,
     #[serde(rename = "ResultData")]
     result_data: Option<CheckAccountTypeData>,
 }
@@ -135,110 +141,45 @@ pub async fn check_account_type(
     // login page + MapleLink (reqwest's `.json()` omits the charset — a
     // bot-tell). See `account_login` for the full rationale.
     let body_bytes = serde_json::to_vec(&body).expect("CheckAccountTypeRequest serializes");
-    let rb = apply_json_headers(client.http().post(url), verification_token, index_url)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/json; charset=utf-8",
-        )
-        .body(body_bytes);
+    let rb = login_post(client, url, verification_token, index_url).body(body_bytes);
     let resp = rb.send().await?;
 
     ensure_success(&resp, "CheckAccountType")?;
     let text = client.bounded_text(resp).await?;
 
-    // WPF sniff: if the body does not begin with `{`, treat it as "no
-    // captcha" rather than a JSON parse error. This defends against the
-    // server returning an HTML error page — rare, but we stay compatible
-    // with the legacy client which simply falls through to `captchaToken
-    // = ""` in that case.
-    if !text.trim_start().starts_with('{') {
+    // Refuse to submit a password after an HTML block page or invalid response.
+    let parsed: CheckAccountTypeResponse = parse_step_json(&text, "CheckAccountType")?;
+
+    classify_check_response(parsed, captcha_token.is_empty())
+}
+
+fn classify_check_response(
+    response: CheckAccountTypeResponse,
+    captcha_empty: bool,
+) -> Result<CheckAccountOutcome, LoginError> {
+    let data = response.result_data.unwrap_or_default();
+    if response.result_code.as_deref() == Some("1") {
         return Ok(CheckAccountOutcome::Proceed {
-            server_captcha: String::new(),
+            server_captcha: data.captcha.unwrap_or_default(),
         });
     }
 
-    let parsed: CheckAccountTypeResponse = parse_step_json(&text, "CheckAccountType")?;
-
-    let succeeded = result_code_is_success(parsed.result_code.as_deref());
-    let is_recaptcha = parsed
-        .result_data
-        .as_ref()
-        .map(|d| d.is_recaptcha)
-        .unwrap_or(false);
-
-    // Diagnostic: the exact server verdict for this step. Parity with
-    // `AccountLogin.Verdict` — it's the only way to see whether beanfun is
-    // genuinely gating the *account* step behind reCAPTCHA (a risk verdict on
-    // our request fingerprint) vs. sailing through like MapleLink on the same
-    // IP. `account` is non-secret; the captcha token itself is never logged.
-    tracing::info!(
-        step = "CheckAccountType.Verdict",
-        account_id = %crate::core::redact::mask(account),
-        result_code = parsed.result_code.as_deref().unwrap_or(""),
-        succeeded,
-        is_recaptcha,
-        captcha_sent = !captcha_token.is_empty(),
-        message = %truncate_for_log(parsed.message.as_deref().unwrap_or("")),
-        "CheckAccountType server response classified"
-    );
-
-    Ok(classify_check_response(
-        succeeded,
-        is_recaptcha,
-        parsed.message.as_deref().unwrap_or_default(),
-        captcha_token.is_empty(),
-        parsed
-            .result_data
-            .and_then(|d| d.captcha)
-            .unwrap_or_default(),
-    ))
-}
-
-/// Borrow at most ~120 chars of a server message for a log line (won't split
-/// a CJK codepoint). Mirrors the helper in [`super::account_login`].
-fn truncate_for_log(s: &str) -> &str {
-    match s.char_indices().nth(120) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
+    let message = response
+        .result_message
+        .filter(|s| !s.is_empty())
+        .or(response.message)
+        .unwrap_or_default();
+    if message_demands_recaptcha(&message)
+        || (captcha_empty && (response.is_recaptcha || data.is_recaptcha))
+    {
+        return Ok(CheckAccountOutcome::RecaptchaRequired);
     }
-}
-
-/// Whether `CheckAccountType` accepted the account check. `"1"` is beanfun's
-/// success code; a missing code defaults to success (MapleLink's
-/// `.unwrap_or(1)` semantics) so a response-shape change degrades to "proceed"
-/// rather than a spurious reCAPTCHA pop.
-fn result_code_is_success(result_code: Option<&str>) -> bool {
-    match result_code {
-        Some(code) => code == "1",
-        None => true,
+    if message.is_empty() {
+        return Err(LoginError::Unknown(
+            "CheckAccountType did not confirm the account".into(),
+        ));
     }
-}
-
-/// Pure mapping from the parsed response fields to a [`CheckAccountOutcome`].
-/// Kept separate so the reCAPTCHA-detection table is unit-testable without
-/// a mock HTTP server.
-///
-/// A reCAPTCHA solve is only demanded when the step **failed** (`!succeeded`)
-/// *and* the server either asks for the "我不是機器人" check or sets
-/// `IsRecaptcha` on an empty-first probe (`captcha_empty`). On a `ResultCode`
-/// success the server accepted the account check — a lingering `IsRecaptcha`
-/// advisory there is the useless pre-password reCAPTCHA, so we forward
-/// the server captcha and proceed. A flag lingering alongside a real error
-/// after a token was already replayed likewise surfaces as the error instead
-/// of looping (see `account_login` for the same rule / the #313/#315/#318
-/// rationale).
-fn classify_check_response(
-    succeeded: bool,
-    is_recaptcha: bool,
-    message: &str,
-    captcha_empty: bool,
-    server_captcha: String,
-) -> CheckAccountOutcome {
-    if !succeeded && (message_demands_recaptcha(message) || (is_recaptcha && captcha_empty)) {
-        CheckAccountOutcome::RecaptchaRequired
-    } else {
-        CheckAccountOutcome::Proceed { server_captcha }
-    }
+    Err(LoginError::ServerMessage(message))
 }
 
 #[cfg(test)]
@@ -246,22 +187,7 @@ mod tests {
     use super::*;
 
     fn parse(body: &str) -> CheckAccountOutcome {
-        // Empty-first probe (no token yet) — the common escalation path.
-        parse_with(body, true)
-    }
-
-    fn parse_with(body: &str, captcha_empty: bool) -> CheckAccountOutcome {
-        let r: CheckAccountTypeResponse = serde_json::from_str(body).expect("valid JSON");
-        classify_check_response(
-            result_code_is_success(r.result_code.as_deref()),
-            r.result_data
-                .as_ref()
-                .map(|d| d.is_recaptcha)
-                .unwrap_or(false),
-            r.message.as_deref().unwrap_or_default(),
-            captcha_empty,
-            r.result_data.and_then(|d| d.captcha).unwrap_or_default(),
-        )
+        classify_check_response(serde_json::from_str(body).expect("valid JSON"), true).unwrap()
     }
 
     /// Reach into the private DTO to assert the JToken coercion
@@ -270,7 +196,7 @@ mod tests {
     #[test]
     fn captcha_integer_response_parses_via_jtoken_coercion() {
         assert_eq!(
-            parse(r#"{"ResultData":{"Captcha":0}}"#),
+            parse(r#"{"ResultCode":1,"ResultData":{"Captcha":0}}"#),
             CheckAccountOutcome::Proceed {
                 server_captcha: "0".to_owned()
             }
@@ -280,7 +206,7 @@ mod tests {
     #[test]
     fn captcha_string_response_still_parses() {
         assert_eq!(
-            parse(r#"{"ResultData":{"Captcha":"TOKEN"}}"#),
+            parse(r#"{"ResultCode":1,"ResultData":{"Captcha":"TOKEN"}}"#),
             CheckAccountOutcome::Proceed {
                 server_captcha: "TOKEN".to_owned()
             }
@@ -290,7 +216,7 @@ mod tests {
     #[test]
     fn captcha_null_response_yields_empty_proceed() {
         assert_eq!(
-            parse(r#"{"ResultData":{"Captcha":null}}"#),
+            parse(r#"{"ResultCode":1,"ResultData":{"Captcha":null}}"#),
             CheckAccountOutcome::Proceed {
                 server_captcha: String::new()
             }
@@ -343,17 +269,22 @@ mod tests {
 
     #[test]
     fn lingering_flag_after_token_does_not_loop() {
-        // IsRecaptcha still set but a token was already replayed
-        // (captcha_empty=false) and the message isn't a robot prompt →
-        // proceed instead of re-opening the widget (#313/#315/#318).
-        assert_eq!(
-            parse_with(
-                r#"{"ResultCode":0,"Message":"資料驗證錯誤","ResultData":{"IsRecaptcha":true,"Captcha":"X"}}"#,
-                false,
-            ),
-            CheckAccountOutcome::Proceed {
-                server_captcha: "X".to_owned()
-            }
-        );
+        let response = serde_json::from_str(
+            r#"{"ResultCode":0,"Message":"資料驗證錯誤","ResultData":{"IsRecaptcha":true,"Captcha":"X"}}"#,
+        ).unwrap();
+        assert!(matches!(
+            classify_check_response(response, false),
+            Err(LoginError::ServerMessage(_))
+        ));
+    }
+
+    #[test]
+    fn result_message_and_top_level_flag_can_request_recaptcha() {
+        for body in [
+            r#"{"ResultCode":0,"ResultMessage":"請點選「我不是機器人」"}"#,
+            r#"{"ResultCode":0,"IsRecaptcha":true}"#,
+        ] {
+            assert_eq!(parse(body), CheckAccountOutcome::RecaptchaRequired);
+        }
     }
 }

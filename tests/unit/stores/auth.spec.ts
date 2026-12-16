@@ -106,8 +106,10 @@ describe('useAuthStore', () => {
       mockLoginRegular.mockReturnValueOnce(
         err({
           code: 'auth.advance_check_required',
-          message: 'need verify',
-          details: { url: 'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=abc' },
+          message: 'Verification required (AUCB001)',
+          details: {
+            url: 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=a%2Bb&next=%2FTW%3Fx%3D1',
+          },
         }),
       )
       const auth = useAuthStore()
@@ -116,7 +118,7 @@ describe('useAuthStore', () => {
       expect(auth.pendingVerify).toBe(true)
       expect(auth.pendingTotp).toBe(false)
       expect(auth.advanceCheckUrl).toBe(
-        'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=abc',
+        'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=a%2Bb&next=%2FTW%3Fx%3D1',
       )
     })
 
@@ -252,7 +254,7 @@ describe('useAuthStore', () => {
         err({
           code: 'auth.advance_check_required',
           message: 'need verify',
-          details: { url: 'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=xyz' },
+          details: { url: 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=xyz' },
         }),
       )
       const result = await auth.loginTotp('123456')
@@ -260,7 +262,7 @@ describe('useAuthStore', () => {
       expect(auth.pendingTotp).toBe(false)
       expect(auth.pendingVerify).toBe(true)
       expect(auth.advanceCheckUrl).toBe(
-        'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=xyz',
+        'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=xyz',
       )
     })
   })
@@ -368,7 +370,7 @@ describe('useAuthStore', () => {
     it('clears pendingVerify + advanceCheckUrl only when result is success', async () => {
       const auth = useAuthStore()
       auth.pendingVerify = true
-      auth.advanceCheckUrl = 'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=ok'
+      auth.advanceCheckUrl = 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=ok'
       const success: VerifySubmit = { result: 'success' }
       mockSubmitVerify.mockReturnValueOnce(ok(success))
       const r = await auth.submitVerify('1234', 'CAP1')
@@ -380,14 +382,14 @@ describe('useAuthStore', () => {
     it('keeps pendingVerify + advanceCheckUrl on wrong_captcha', async () => {
       const auth = useAuthStore()
       auth.pendingVerify = true
-      auth.advanceCheckUrl = 'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=keep'
+      auth.advanceCheckUrl = 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=keep'
       const wrong: VerifySubmit = { result: 'wrong_captcha' }
       mockSubmitVerify.mockReturnValueOnce(ok(wrong))
       const r = await auth.submitVerify('1234', 'CAPX')
       expect(r).toEqual(wrong)
       expect(auth.pendingVerify).toBe(true)
       expect(auth.advanceCheckUrl).toBe(
-        'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=keep',
+        'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=keep',
       )
     })
   })
@@ -431,7 +433,7 @@ describe('useAuthStore', () => {
       auth.pendingTotp = true
       auth.pendingVerify = true
       auth.qrChallenge = { bitmap_base64: 'x', deeplink: null }
-      auth.advanceCheckUrl = 'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=keep'
+      auth.advanceCheckUrl = 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=keep'
       auth.setLoginIntent({
         region: 'TW',
         accountId: 'alice',
@@ -490,7 +492,7 @@ describe('useAuthStore', () => {
       auth.pendingTotp = true
       auth.pendingVerify = true
       auth.qrChallenge = { bitmap_base64: 'x', deeplink: null }
-      auth.advanceCheckUrl = 'https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?SN=z'
+      auth.advanceCheckUrl = 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?SN=z'
       mockLogout.mockReturnValueOnce(ok(null))
       await auth.logout()
       expect(mockLogout).toHaveBeenCalledTimes(1)

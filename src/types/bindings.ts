@@ -235,7 +235,7 @@ async loginQrCheck() : Promise<Result<QrStatus, CommandError>> {
  * - **TW only.** Mirrors [`login_qr_start`]: the WPF
  * `MainWindow.xaml.cs::loginMethodInit` (L1099-1114) hides the
  * `btn_GamePass` button under HK, and the GamePass WebView path
- * hardcodes the TW `login.beanfun.com/GP/GPLoginInfo.aspx` host.
+ * starts at the official TW login index.
  * Non-TW callers receive `auth.gamepass_unsupported_region`
  * (mapped from [`LoginError::GamepassUnsupportedRegion`]) before
  * any HTTP traffic / window allocation.
@@ -350,7 +350,7 @@ async loginGamepassStart(region: LoginRegion) : Promise<Result<null, CommandErro
  * 
  * - Creates a single [`tauri::WebviewWindow`] labelled
  * [`GAMEPASS_WINDOW_LABEL`], navigating to
- * `https://login.beanfun.com/Login/Index?pSKey={skey}`.
+ * `https://login.games.gamania.com/Login/Index?pSKey={skey}`.
  * - Injects [`GAMEPASS_AUTOCLICK_JS`] into every page the WebView
  * loads — harmless on non-GamePass pages (the `querySelector`
  * returns `null`).
@@ -427,7 +427,7 @@ async resumeTwLoginWithRecaptcha(token: string) : Promise<Result<SessionInfo, Co
  * Preconditions: a prior TW `login_regular` / `resume_tw_login_with_recaptcha`
  * hit `AccountLogin ResultCode==2` and parked a [`PendingTwLogin`] (step
  * `AccountLogin`); the frontend then drove the verify flow
- * (`get_verify_page_info` → `submit_verify` == success) on its own cookie
+ * (`get_verify_page_info` → `submit_verify` == success) on the same cookie
  * jar, and now calls this to finish.
  * 
  * This re-submits **AccountLogin on the same session** (reusing the stashed
@@ -502,8 +502,7 @@ async closeRecaptchaWindow() : Promise<Result<null, CommandError>> {
  * 
  * - `advance_check_url` — optional override URL (typically the one
  * carried by the prior `auth.advance_check_required` error's
- * `details.url`). `None` falls back to the static TW URL (same
- * fallback semantics as the service-layer fn).
+ * `details.url`). `None` selects the regional default.
  * 
  * # Side effects
  * 
@@ -513,11 +512,8 @@ async closeRecaptchaWindow() : Promise<Result<null, CommandError>> {
  * - Does **not** touch `pending_totp` / `pending_qr`: a verify flow
  * is orthogonal to login (see [`PendingVerify`] docs).
  * 
- * # Why mint a fresh client?
- * 
- * See [`PendingVerify`] — verify lives on its own cookie jar so the
- * backend never holds a plaintext password across the verify
- * round-trips, and so a re-run produces deterministic state.
+ * TW resumes the pending regular login with the same jar and nonce.
+ * HK has no pending TW login and retains its legacy verification origin.
  */
 async getVerifyPageInfo(advanceCheckUrl: string | null) : Promise<Result<VerifyPage, CommandError>> {
     try {
@@ -3173,7 +3169,7 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | Partial
  */
 export type LoginRegion = 
 /**
- * Taiwan — `tw.beanfun.com` portal, `login.beanfun.com` login host.
+ * Taiwan — `tw.games.gamania.com` portal, `login.games.gamania.com` login host.
  */
 "TW" | 
 /**

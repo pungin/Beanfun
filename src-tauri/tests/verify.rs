@@ -200,6 +200,136 @@ async fn hk_happy_path_runs_full_flow_via_tw_newlogin_routing() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
+async fn redirects_and_form_actions_resolve_against_the_last_identity_page() {
+    let server = MockServer::start().await;
+    let client = tw_client_for(&server);
+    Mock::given(path("/LoginCheck/AdvanceCheck.aspx"))
+        .and(query_param("back", "/a?x=1&y=b+c"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .append_header("Location", "challenge/page.aspx?attempt=2")
+                .append_header("Set-Cookie", "challenge=active; Path=/LoginCheck"),
+        )
+        .mount(&server)
+        .await;
+    let html = full_verify_page_html().replace(
+        r#"action="AdvanceCheck.aspx?ReturnUrl=foo&amp;sid=BAR""#,
+        "action='./submit.aspx?back=%2Ffoo%3Fx%3D1%26y%3D2&amp;sid=a%2Bb%3D'",
+    );
+    Mock::given(path("/LoginCheck/challenge/page.aspx"))
+        .and(wiremock::matchers::header_regex(
+            "cookie",
+            "challenge=active",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .mount(&server)
+        .await;
+    let info = get_verify_page_info(
+        &client,
+        Some("LoginCheck/AdvanceCheck.aspx?back=%2Fa%3Fx%3D1%26y%3Db%2Bc"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        info.form_action,
+        format!(
+            "{}/LoginCheck/challenge/submit.aspx?back=%2Ffoo%3Fx%3D1%26y%3D2&sid=a%2Bb%3D",
+            server.uri()
+        )
+    );
+    Mock::given(method("POST"))
+        .and(path("/LoginCheck/challenge/submit.aspx"))
+        .and(query_param("sid", "a+b="))
+        .and(wiremock::matchers::header_regex(
+            "cookie",
+            "challenge=active",
+        ))
+        .and(wiremock::matchers::header("origin", server.uri().as_str()))
+        .and(wiremock::matchers::header(
+            "referer",
+            format!("{}/LoginCheck/challenge/page.aspx?attempt=2", server.uri()).as_str(),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<script>alert('資料已驗證成功');</script>"),
+        )
+        .mount(&server)
+        .await;
+    assert_eq!(
+        submit_verify(&client, &info, "verify", "captcha")
+            .await
+            .unwrap(),
+        VerifyOutcome::Success
+    );
+}
+
+#[tokio::test]
+async fn verification_does_not_replay_a_code_on_method_preserving_redirects() {
+    for status in [307, 308] {
+        let server = MockServer::start().await;
+        let client = tw_client_for(&server);
+        let page = page_info_pointing_at(&server);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).append_header("Location", "/second"))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            submit_verify(&client, &page, "verify", "captcha").await,
+            Err(LoginError::InvalidUrl(_))
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn verification_rejects_untrusted_pages_actions_and_redirects_before_contact() {
+    let server = MockServer::start().await;
+    let client = tw_client_for(&server);
+    let other = MockServer::start().await;
+    let external = format!("{}/verify?sid=private", other.uri());
+    let html =
+        full_verify_page_html().replace("AdvanceCheck.aspx?ReturnUrl=foo&amp;sid=BAR", &external);
+    mount_advance_check_get(&server, &html).await;
+    for target in [Some(external.as_str()), None] {
+        let err = get_verify_page_info(&client, target).await.unwrap_err();
+        assert!(matches!(err, LoginError::InvalidUrl(_)));
+        assert!(!err.to_string().contains("private"));
+    }
+    for endpoint in ["/jump", "/LoginCheck/BotDetectCaptcha.ashx"] {
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(302).append_header("Location", external.as_str()))
+            .mount(&server)
+            .await;
+    }
+    assert!(matches!(
+        get_verify_page_info(&client, Some("/jump")).await,
+        Err(LoginError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        get_verify_captcha(&client, "id").await,
+        Err(LoginError::InvalidUrl(_))
+    ));
+    let mut page = VerifyPageInfo {
+        page_url: client.config().endpoints.newlogin_base.clone(),
+        viewstate: "vs".into(),
+        viewstate_generator: None,
+        event_validation: "ev".into(),
+        samplecaptcha: "id".into(),
+        lbl_auth_type: "email".into(),
+        form_action: external,
+    };
+    assert!(matches!(
+        submit_verify(&client, &page, "verify", "captcha").await,
+        Err(LoginError::InvalidUrl(_))
+    ));
+    page.form_action = format!("{}/jump", server.uri());
+    assert!(matches!(
+        submit_verify(&client, &page, "verify", "captcha").await,
+        Err(LoginError::InvalidUrl(_))
+    ));
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn get_verify_page_info_uses_passed_url_when_some() {
     let server = MockServer::start().await;
     let client = tw_client_for(&server);
@@ -286,6 +416,7 @@ async fn get_verify_captcha_too_small_returns_typed_error() {
 
 fn page_info_for_submit() -> VerifyPageInfo {
     VerifyPageInfo {
+        page_url: Endpoints::tw().newlogin_base,
         viewstate: "VS_SUB".into(),
         viewstate_generator: Some("GEN_SUB".into()),
         event_validation: "EV_SUB".into(),
@@ -302,6 +433,7 @@ fn page_info_for_submit() -> VerifyPageInfo {
 /// caller in production; tests fabricate one directly.
 fn page_info_pointing_at(server: &MockServer) -> VerifyPageInfo {
     VerifyPageInfo {
+        page_url: Url::parse(&format!("{}/LoginCheck/AdvanceCheck.aspx", server.uri())).unwrap(),
         form_action: format!("{}/LoginCheck/AdvanceCheck.aspx", server.uri()),
         ..page_info_for_submit()
     }

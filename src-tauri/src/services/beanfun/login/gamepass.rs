@@ -8,9 +8,9 @@
 //! `BeanfunClient.Login.cs::GamePassLogin` (L803-836):
 //!
 //! - `TryCompleteLogin` reads WebView2 cookies from three portal
-//!   domains (`tw.beanfun.com`, `login.beanfun.com`,
-//!   `tw.newlogin.beanfun.com`), finds `bfWebToken` scoped to
-//!   `tw.beanfun.com`, and — when present — converts every cookie
+//!   domains (`tw.games.gamania.com`, `login.games.gamania.com`,
+//!   `auth.games.gamania.com`), finds `bfWebToken` scoped to
+//!   `tw.games.gamania.com`, and — when present — converts every cookie
 //!   back to `System.Net.Cookie` and hands them plus the token to
 //!   `App.MainWnd.GamePassLoginCompleted`.
 //! - `GamePassLogin` then syncs each cookie into the
@@ -80,7 +80,7 @@ use super::read_bfwebtoken_from_jar;
 ///
 /// The WebView's `cookies_for_url(url)` returns cookies scoped to a
 /// single origin. GamePass harvests from **three** origins
-/// (`tw.beanfun.com`, `login.beanfun.com`, `tw.newlogin.beanfun.com`)
+/// (`tw.games.gamania.com`, `login.games.gamania.com`, `auth.games.gamania.com`)
 /// because the redirect chain lands on all three and `bfWebToken`
 /// can only be confirmed against the portal origin. Callers invoke
 /// this helper once per origin, passing the matching `source_url`,
@@ -92,7 +92,7 @@ use super::read_bfwebtoken_from_jar;
 /// Merging the three sets and inserting them under a single origin
 /// would silently miscategorise cookies whose `Domain` attribute
 /// doesn't domain-match the merged URL; merging into the broadest
-/// origin (e.g. `.beanfun.com`) wouldn't match WPF's structure and
+/// origin (e.g. `.games.gamania.com`) wouldn't match WPF's structure and
 /// would risk accepting cookies the real WPF code would have
 /// rejected.
 ///
@@ -216,7 +216,7 @@ where
 /// `CookieContainer` does implicitly) — a scope change the beanfun
 /// portal tolerates because the session id it plants is already
 /// single-attempt-scoped on the server side and never leaves the
-/// `beanfun.com` eTLD+1 within this flow.
+/// `games.gamania.com` domain within this flow.
 ///
 /// Cookies whose `CookieDomain` is `NotPresent` / `Empty` are not
 /// reachable from `iter_unexpired` in practice (the store itself
@@ -273,9 +273,9 @@ where
         let mut raw = cookie.deref().clone();
 
         // WebView2's `ICoreWebView2CookieManager::CreateCookie` treats
-        // the domain literally: `"beanfun.com"` matches only the exact
-        // host, while `".beanfun.com"` matches the apex **and** every
-        // subdomain (`bfweb.hk.beanfun.com`, `tw.beanfun.com`, …).
+        // the domain literally: `"games.gamania.com"` matches only the exact
+        // host, while `".games.gamania.com"` matches the apex **and** every
+        // subdomain (`login.games.gamania.com`, `tw.games.gamania.com`, …).
         //
         // Suffix cookies (from `Set-Cookie` with explicit `Domain=`)
         // must domain-match subdomains per RFC 6265 §5.2.3. The store's
@@ -296,6 +296,7 @@ where
             domain_str
         };
         raw.set_domain(webview_domain);
+        raw.set_path(String::from(&cookie.path));
 
         sink(raw)?;
         seeded += 1;
@@ -355,16 +356,6 @@ pub fn try_complete_gamepass_login(
 
     let region = client.config().region;
 
-    tracing::info!(
-        step = "GamepassLoginCompleted",
-        region = ?region,
-        // account_id deferred; matches the "<deferred>" sentinel in
-        // `completed.rs` so the two log sites read consistently in
-        // post-mortems.
-        account_id = "<deferred>",
-        "GamePass login completed successfully"
-    );
-
     Some(Session::new(
         region,
         session_key,
@@ -401,10 +392,83 @@ mod tests {
     // ── inject_webview_cookies ────────────────────────────────────
 
     #[test]
+    fn same_named_host_cookies_do_not_cross_tw_origins() {
+        let client = tw_client();
+        let endpoints = &client.config().endpoints;
+        let origins = [
+            (&endpoints.portal_base, "portal"),
+            (&endpoints.login_base, "login"),
+            (&endpoints.newlogin_base, "identity"),
+        ];
+        let store = client.cookie_store();
+        let mut jar = store.lock().unwrap();
+        for (url, value) in origins {
+            jar.parse(&format!("ASP.NET_SessionId={value}; Secure; Path=/"), url)
+                .unwrap();
+        }
+        jar.parse(
+            "shared=yes; Domain=.games.gamania.com; Secure; Path=/",
+            &endpoints.newlogin_base,
+        )
+        .unwrap();
+        jar.parse("bfWebToken=foreign; Secure; Path=/", &endpoints.login_base)
+            .unwrap();
+        for (url, value) in origins {
+            let cookies: Vec<_> = jar
+                .get_request_values(&url.join("beanfun_block/bflogin/return.aspx").unwrap())
+                .collect();
+            assert!(cookies.contains(&("shared", "yes")));
+            assert!(cookies.contains(&("ASP.NET_SessionId", value)));
+            assert_eq!(
+                cookies
+                    .iter()
+                    .filter(|(name, _)| *name == "ASP.NET_SessionId")
+                    .count(),
+                1
+            );
+        }
+        assert!(jar
+            .matches(&crate::services::beanfun::Endpoints::hk().portal_base)
+            .is_empty());
+        drop(jar);
+        assert!(read_bfwebtoken_from_jar(&client).is_none());
+        store
+            .lock()
+            .unwrap()
+            .parse("bfWebToken=portal; Secure; Path=/", &endpoints.portal_base)
+            .unwrap();
+        assert_eq!(read_bfwebtoken_from_jar(&client).as_deref(), Some("portal"));
+        store
+            .lock()
+            .unwrap()
+            .parse(
+                "bfWebToken=ambiguous; Domain=.games.gamania.com; Secure; Path=/",
+                &endpoints.login_base,
+            )
+            .unwrap();
+        assert!(read_bfwebtoken_from_jar(&client).is_none());
+        let previous = super::super::portal_tokens(&client);
+        store
+            .lock()
+            .unwrap()
+            .parse(
+                "bfWebToken=; Domain=.games.gamania.com; Secure; Path=/; Max-Age=0",
+                &endpoints.login_base,
+            )
+            .unwrap();
+        assert_eq!(read_bfwebtoken_from_jar(&client).as_deref(), Some("portal"));
+        assert!(super::super::return_aspx::fresh_token(&client, &previous).is_err());
+    }
+
+    #[test]
     fn inject_webview_cookies_writes_portal_scoped_cookie_into_jar() {
         let client = tw_client();
-        let source_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
-        let cookies = vec![raw_cookie("bfWebToken", "WTOKEN_GP", "tw.beanfun.com")];
+        let source_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
+        let cookies = vec![raw_cookie(
+            "bfWebToken",
+            "WTOKEN_GP",
+            "tw.games.gamania.com",
+        )];
 
         inject_webview_cookies(&client, &source_url, cookies);
 
@@ -424,20 +488,26 @@ mod tests {
         // a different source URL must NOT overwrite or drop the
         // first set.
         let client = tw_client();
-        let tw_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
-        let login_url: Url = "https://login.beanfun.com/".parse().expect("valid url");
+        let tw_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
+        let login_url: Url = "https://login.games.gamania.com/"
+            .parse()
+            .expect("valid url");
 
         inject_webview_cookies(
             &client,
             &tw_url,
-            vec![raw_cookie("bfWebToken", "WT_TW", "tw.beanfun.com")],
+            vec![raw_cookie("bfWebToken", "WT_TW", "tw.games.gamania.com")],
         );
         inject_webview_cookies(
             &client,
             &login_url,
             // An auth-session cookie that would land on
-            // `login.beanfun.com` during the GamePass flow.
-            vec![raw_cookie("BF_SESSION", "SESS_LOGIN", "login.beanfun.com")],
+            // `login.games.gamania.com` during the GamePass flow.
+            vec![raw_cookie(
+                "BF_SESSION",
+                "SESS_LOGIN",
+                "login.games.gamania.com",
+            )],
         );
 
         // Portal-scoped lookup still sees the TW token.
@@ -456,13 +526,13 @@ mod tests {
         // launder such cookies into the jar under a different
         // origin.
         let client = tw_client();
-        let tw_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
+        let tw_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
         let foreign = raw_cookie("bfWebToken", "SHOULD_BE_DROPPED", "evil.example.com");
 
         inject_webview_cookies(&client, &tw_url, vec![foreign]);
 
         // Jar stays empty — the cookie was refused, not misfiled
-        // under tw.beanfun.com.
+        // under tw.games.gamania.com.
         assert!(
             read_bfwebtoken_from_jar(&client).is_none(),
             "mismatched-Domain cookie must be dropped, not laundered",
@@ -472,7 +542,7 @@ mod tests {
     #[test]
     fn inject_webview_cookies_empty_input_is_a_no_op() {
         let client = tw_client();
-        let url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
+        let url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
         inject_webview_cookies(&client, &url, std::iter::empty::<RawCookie<'static>>());
         assert!(read_bfwebtoken_from_jar(&client).is_none());
     }
@@ -485,15 +555,21 @@ mod tests {
     fn seed_yields_every_unexpired_cookie_to_the_sink() {
         // Build a jar with two cookies on distinct origins — matches
         // the shape `get_session_key` leaves behind (ASP.NET session
-        // cookies on tw.beanfun.com / login.beanfun.com).
+        // cookies on tw.games.gamania.com / login.games.gamania.com).
         let client = tw_client();
-        let portal_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
-        let login_url: Url = "https://login.beanfun.com/".parse().expect("valid url");
+        let portal_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
+        let login_url: Url = "https://login.games.gamania.com/"
+            .parse()
+            .expect("valid url");
 
         inject_webview_cookies(
             &client,
             &portal_url,
-            vec![raw_cookie("BF_SESSION", "PORTAL_SID", "tw.beanfun.com")],
+            vec![raw_cookie(
+                "BF_SESSION",
+                "PORTAL_SID",
+                "tw.games.gamania.com",
+            )],
         );
         inject_webview_cookies(
             &client,
@@ -501,7 +577,7 @@ mod tests {
             vec![raw_cookie(
                 "ASP.NET_SessionId",
                 "LOGIN_SID",
-                "login.beanfun.com",
+                "login.games.gamania.com",
             )],
         );
 
@@ -548,7 +624,7 @@ mod tests {
     #[test]
     fn seed_propagates_sink_error_and_short_circuits() {
         let client = tw_client();
-        let portal_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
+        let portal_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
 
         // Inject TWO cookies so we can observe short-circuit:
         // if the loop kept going after the first Err, the second
@@ -557,8 +633,8 @@ mod tests {
             &client,
             &portal_url,
             vec![
-                raw_cookie("COOKIE_A", "VAL_A", "tw.beanfun.com"),
-                raw_cookie("COOKIE_B", "VAL_B", "tw.beanfun.com"),
+                raw_cookie("COOKIE_A", "VAL_A", "tw.games.gamania.com"),
+                raw_cookie("COOKIE_B", "VAL_B", "tw.games.gamania.com"),
             ],
         );
 
@@ -587,7 +663,9 @@ mod tests {
     #[test]
     fn seed_rehydrates_domain_attribute_on_host_only_cookies() {
         let client = tw_client();
-        let login_url: Url = "https://login.beanfun.com/".parse().expect("valid url");
+        let login_url: Url = "https://login.games.gamania.com/"
+            .parse()
+            .expect("valid url");
 
         let host_only = RawCookie::parse("ASP.NET_SessionId=LIVE_SID; Path=/")
             .expect("cookie parses")
@@ -613,7 +691,7 @@ mod tests {
         assert_eq!(seen[0].name(), "ASP.NET_SessionId");
         assert_eq!(
             seen[0].domain(),
-            Some("login.beanfun.com"),
+            Some("login.games.gamania.com"),
             "seed MUST stamp the resolved host back onto the RawCookie's Domain attribute",
         );
     }
@@ -626,12 +704,16 @@ mod tests {
     #[test]
     fn seed_preserves_explicit_domain_on_suffix_cookies() {
         let client = tw_client();
-        let portal_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
+        let portal_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
 
         inject_webview_cookies(
             &client,
             &portal_url,
-            vec![raw_cookie("bfWebToken", "WT_SUFFIX", "tw.beanfun.com")],
+            vec![raw_cookie(
+                "bfWebToken",
+                "WT_SUFFIX",
+                "tw.games.gamania.com",
+            )],
         );
 
         let mut seen: Vec<RawCookie<'static>> = Vec::new();
@@ -645,7 +727,7 @@ mod tests {
         assert_eq!(seen[0].name(), "bfWebToken");
         assert_eq!(
             seen[0].domain(),
-            Some("tw.beanfun.com"),
+            Some("tw.games.gamania.com"),
             "explicit Domain attribute must be preserved verbatim",
         );
     }
@@ -659,11 +741,11 @@ mod tests {
     #[test]
     fn seed_yields_owned_static_cookies() {
         let client = tw_client();
-        let portal_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
+        let portal_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
         inject_webview_cookies(
             &client,
             &portal_url,
-            vec![raw_cookie("OWNED_TEST", "VAL", "tw.beanfun.com")],
+            vec![raw_cookie("OWNED_TEST", "VAL", "tw.games.gamania.com")],
         );
 
         let mut stash: Vec<RawCookie<'static>> = Vec::new();
@@ -697,14 +779,14 @@ mod tests {
     #[test]
     fn try_complete_returns_session_when_web_token_present_on_portal_origin() {
         let client = tw_client();
-        let source_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
+        let source_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
         inject_webview_cookies(
             &client,
             &source_url,
             vec![raw_cookie(
                 "bfWebToken",
                 "WTOKEN_GP_HAPPY",
-                "tw.beanfun.com",
+                "tw.games.gamania.com",
             )],
         );
 
@@ -724,12 +806,14 @@ mod tests {
 
     #[test]
     fn try_complete_returns_none_when_token_visible_only_on_foreign_origin() {
-        // If the WebView injected bfWebToken into, say, `login.beanfun.com`
+        // If the WebView injected bfWebToken into, say, `login.games.gamania.com`
         // instead of the portal, the portal-scoped lookup must miss it
         // and we must keep waiting for the next page load. This pins
         // the "scope matters" invariant shared with `completed.rs`.
         let client = tw_client();
-        let login_url: Url = "https://login.beanfun.com/".parse().expect("valid url");
+        let login_url: Url = "https://login.games.gamania.com/"
+            .parse()
+            .expect("valid url");
 
         inject_webview_cookies(
             &client,
@@ -737,7 +821,7 @@ mod tests {
             vec![raw_cookie(
                 "bfWebToken",
                 "WT_WRONG_SCOPE",
-                "login.beanfun.com",
+                "login.games.gamania.com",
             )],
         );
 
@@ -755,11 +839,11 @@ mod tests {
         // way WPF `GamePassLogin` L807 defaults them) when the
         // public-API contract is to echo the caller's values.
         let client = tw_client();
-        let source_url: Url = "https://tw.beanfun.com/".parse().expect("valid url");
+        let source_url: Url = "https://tw.games.gamania.com/".parse().expect("valid url");
         inject_webview_cookies(
             &client,
             &source_url,
-            vec![raw_cookie("bfWebToken", "WT", "tw.beanfun.com")],
+            vec![raw_cookie("bfWebToken", "WT", "tw.games.gamania.com")],
         );
 
         let session =

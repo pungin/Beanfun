@@ -106,7 +106,9 @@ use crate::commands::{
 };
 use crate::services::beanfun::{
     account::get_accounts as service_get_accounts,
-    client::{BeanfunClient, ClientConfig, LoginRegion},
+    client::{
+        same_origin, BeanfunClient, ClientConfig, Endpoints, LoginRegion, TW_LOGIN, TW_ORIGINS,
+    },
     login::{
         finalize_qr_login, get_session_key, init_qr_login, inject_webview_cookies,
         login_registered_device, login_totp as login_totp_service, login_with,
@@ -495,6 +497,7 @@ pub async fn login_regular(
     *state.pending_qr.write().await = None;
     *state.pending_gamepass.write().await = None;
     *state.pending_tw_login.write().await = None;
+    *state.pending_verify.write().await = None;
 
     let client = BeanfunClient::new(ClientConfig::for_region(region))?;
     let creds = Credentials::new(account, password);
@@ -596,7 +599,7 @@ pub async fn resume_tw_login_with_recaptcha(
 /// Preconditions: a prior TW `login_regular` / `resume_tw_login_with_recaptcha`
 /// hit `AccountLogin ResultCode==2` and parked a [`PendingTwLogin`] (step
 /// `AccountLogin`); the frontend then drove the verify flow
-/// (`get_verify_page_info` → `submit_verify` == success) on its own cookie
+/// (`get_verify_page_info` → `submit_verify` == success) on the same cookie
 /// jar, and now calls this to finish.
 ///
 /// This re-submits **AccountLogin on the same session** (reusing the stashed
@@ -888,6 +891,8 @@ pub async fn login_qr_start(
 ) -> Result<QrStart, CommandError> {
     *state.pending_totp.write().await = None;
     *state.pending_qr.write().await = None;
+    *state.pending_tw_login.write().await = None;
+    *state.pending_verify.write().await = None;
 
     let client = BeanfunClient::new(ClientConfig::for_region(region))?;
     let skey = get_session_key(&client).await?;
@@ -1066,23 +1071,7 @@ const GAMEPASS_CANCELLED_EVENT: &str = "gamepass-login-cancelled";
 /// `bfWebToken` is visible on the portal origin after all inserts
 /// land), but we keep it stable and portal-first so traces read
 /// "happy path first" in operator logs.
-const GAMEPASS_HARVEST_URLS: &[&str] = &[
-    "https://tw.beanfun.com",
-    "https://login.beanfun.com",
-    "https://tw.newlogin.beanfun.com",
-];
-
-/// URL path markers WPF's `GamePassBrowser.OnNavigationCompleted`
-/// uses as "redirect has landed on beanfun.com, try completion now"
-/// signals. Every other URL (Login/Index entry page, intermediate
-/// OAuth hops on `gamepass.beanfun.com`, captcha iframes, etc.) is
-/// a no-op for completion — we wait for the next page load.
-///
-/// Matching by substring (not exact path) keeps us compatible with
-/// minor URL shape tweaks on the portal side (e.g. query-string
-/// additions) and mirrors the WPF `uri.Contains("return.aspx")`
-/// check verbatim.
-const GAMEPASS_COMPLETION_PATH_MARKERS: &[&str] = &["return.aspx", "index.aspx", "SendLogin"];
+const GAMEPASS_HARVEST_URLS: &[&str] = &TW_ORIGINS;
 
 /// JavaScript injected via Tauri's `initialization_script` that
 /// auto-clicks the GamePass login button once the entry page's
@@ -1109,7 +1098,7 @@ const GAMEPASS_COMPLETION_PATH_MARKERS: &[&str] = &["return.aspx", "index.aspx",
 /// `initialization_script` for the GamePass window. Two behaviours keyed on
 /// the current host:
 ///
-/// - **`login.beanfun.com`** — poll for the asynchronously-rendered
+/// - **`login.games.gamania.com`** — poll for the asynchronously-rendered
 ///   `a.use-gama-pass` anchor and click it once (the anchor is injected by
 ///   beanfun's `initLogin` AJAX *after* DOMContentLoaded, so the old
 ///   click-on-DOMContentLoaded missed it and the click only ever landed on
@@ -1128,9 +1117,7 @@ const GAMEPASS_COMPLETION_PATH_MARKERS: &[&str] = &["return.aspx", "index.aspx",
 const GAMEPASS_INIT_JS_TEMPLATE: &str = r##"(() => {
   const ACC = {ACC};
   const PW = {PW};
-  const host = location.hostname;
-
-  if (host.indexOf("login.beanfun.com") >= 0) {
+  if (location.origin === "{TW_LOGIN}" && location.pathname.toLowerCase() === "/login/index") {
     const KEY = "__bf_gp_clicked";
     const seen = () => { try { return !!sessionStorage.getItem(KEY); } catch (e) { return false; } };
     if (seen()) return;
@@ -1148,7 +1135,7 @@ const GAMEPASS_INIT_JS_TEMPLATE: &str = r##"(() => {
     return;
   }
 
-  if (host.indexOf("accounts.gamania.com") < 0) return;
+  if (location.origin !== "https://accounts.gamania.com") return;
   if (!ACC && !PW) return;
 
   const setVal = (el, v) => {
@@ -1216,6 +1203,7 @@ fn build_gamepass_init_script(account: &str, password: &str) -> String {
     let acc = serde_json::to_string(account).unwrap_or_else(|_| "\"\"".to_owned());
     let pw = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_owned());
     GAMEPASS_INIT_JS_TEMPLATE
+        .replace("{TW_LOGIN}", TW_LOGIN)
         .replace("{ACC}", &acc)
         .replace("{PW}", &pw)
 }
@@ -1246,6 +1234,7 @@ fn build_gamepass_init_script(account: &str, password: &str) -> String {
 ///
 /// `{STEP}` is replaced with the [`RecaptchaStep::as_wire`] discriminator.
 const RECAPTCHA_HARVEST_JS_TEMPLATE: &str = r##"(() => {
+  if (location.origin !== "{TW_LOGIN}" || location.pathname.toLowerCase() !== "/login/index") return;
   const STEP = "{STEP}";
   // Hide the automation flag so Google's reCAPTCHA doesn't hard-challenge us
   // (parity with the browser arg + the other webviews / MapleLink).
@@ -1369,7 +1358,9 @@ const RECAPTCHA_HARVEST_JS_TEMPLATE: &str = r##"(() => {
 
 /// Build the harvest script with the step discriminator interpolated.
 fn build_recaptcha_harvest_script(step: RecaptchaStep) -> String {
-    RECAPTCHA_HARVEST_JS_TEMPLATE.replace("{STEP}", step.as_wire())
+    RECAPTCHA_HARVEST_JS_TEMPLATE
+        .replace("{TW_LOGIN}", TW_LOGIN)
+        .replace("{STEP}", step.as_wire())
 }
 
 /// Tauri event emitted by [`open_recaptcha_window`] once the solved
@@ -1394,6 +1385,14 @@ fn parse_mltoken_fragment(fragment: &str) -> Option<(RecaptchaStep, String)> {
     Some((step, token.to_owned()))
 }
 
+fn recaptcha_token_for_page(url: &Url, expected: &Url, step: RecaptchaStep) -> Option<String> {
+    if !Endpoints::tw().is_login_index(url) || url.query() != expected.query() {
+        return None;
+    }
+    let (actual_step, token) = parse_mltoken_fragment(url.fragment()?)?;
+    (actual_step == step).then_some(token)
+}
+
 /// Strip query parameters from a URL for safe logging.
 ///
 /// Thin adapter over [`crate::core::redact::redact_uri`], which is the
@@ -1405,33 +1404,15 @@ fn redact_url_query(url: &Url) -> String {
     crate::core::redact::redact_uri(url.as_str())
 }
 
-/// Check whether `url` is a landing page WPF's
-/// `GamePassBrowser.OnNavigationCompleted` would have triggered
-/// completion for.
-///
-/// The filter is deliberately identical to WPF's — host ends with
-/// `beanfun.com` **and** path carries one of the three completion
-/// markers. Broadening it would cost nothing functionally
-/// ([`try_complete_gamepass_login`] returns `None` when the token
-/// isn't ready yet), but pinning the WPF semantics makes behavioural
-/// regressions in the completion sequence easy to attribute to
-/// either "upstream portal URL changed" or "we deviated from WPF".
+/// The login host can finish on SendLogin, while the portal can land
+/// directly on its home page. Other origins and error pages never qualify.
 fn should_try_gamepass_completion(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if !host.ends_with("beanfun.com") {
-        return false;
-    }
-    let path = url.path();
-    GAMEPASS_COMPLETION_PATH_MARKERS
-        .iter()
-        .any(|marker| path.contains(marker))
+    let endpoints = Endpoints::tw();
+    endpoints.is_portal_landing(url)
+        || (same_origin(url, &endpoints.login_base)
+            && url.path().eq_ignore_ascii_case("/Login/SendLogin"))
 }
 
-/// Parse a harvest origin constant into a [`Url`] — infallible by
-/// construction because the constants are static HTTPS origins, but
-/// factored out so the assertion reads at every call site.
 /// Await the completion receiver from
 /// [`crate::commands::cookie_native::clear_beanfun_cookies_native`],
 /// bounded so a WebView2 hiccup can never stall the login flow.
@@ -1451,158 +1432,22 @@ async fn await_cookie_clear(rx: tokio::sync::oneshot::Receiver<bool>) -> bool {
     }
 }
 
+fn fresh_webview_token(token: &str, current: &[String], previous: &[String]) -> bool {
+    !token.is_empty()
+        && current.iter().any(|value| value == token)
+        && !previous.iter().any(|value| value == token)
+}
+
+fn web_tokens(cookies: &[reqwest_cookie_store::RawCookie<'_>]) -> Vec<String> {
+    cookies
+        .iter()
+        .filter(|c| c.name().eq_ignore_ascii_case("bfWebToken") && !c.value().trim().is_empty())
+        .map(|c| c.value().to_owned())
+        .collect()
+}
+
 fn parse_harvest_url(raw: &str) -> Url {
     Url::parse(raw).expect("GAMEPASS_HARVEST_URLS entry must be a valid absolute URL")
-}
-
-/// Diagnostic — log the **names** (never the values) of the cookies
-/// the GamePass WebView currently exposes for each
-/// [`GAMEPASS_HARVEST_URLS`] origin.
-///
-/// # Why this exists (issue #296)
-///
-/// The re-login fix wipes the beanfun cookies from the WebView2 store
-/// before seeding a fresh session (see [`open_gamepass_window`]).
-/// Because the clear happens inside a native COM closure with no
-/// return-value cookie dump, the only way to *prove on a live run* that no stale
-/// `bfWebToken` survived a logout → re-login cycle is to read the
-/// WebView's own view of its cookies on the first page load (the
-/// `Login/Index` entry page, before the user authenticates).
-///
-/// Expected traces on a healthy re-login:
-///
-/// - On the entry page: only the freshly-seeded portal-session
-///   cookies (e.g. `ASP.NET_SessionId`) — **no** `bfWebToken`. A
-///   lingering `bfWebToken` here means the clear failed (or WebView2
-///   restored it from disk) and is the smoking gun for a #296
-///   regression.
-/// - After a real GamePass authentication: `bfWebToken` appears,
-///   which is what [`try_complete_gamepass_login`] then harvests.
-///
-/// Values are deliberately omitted — session cookies are
-/// credentials-equivalent and structured log sinks would capture
-/// them (same stance as [`trace_cookie_jar`]).
-///
-/// Read errors per origin are logged at WARN but never abort the
-/// caller; this is a best-effort observability hook, not a control-
-/// flow gate.
-fn trace_webview_cookies<R: tauri::Runtime>(step: &'static str, window: &WebviewWindow<R>) {
-    for raw_origin in GAMEPASS_HARVEST_URLS {
-        let origin = parse_harvest_url(raw_origin);
-        match window.cookies_for_url(origin.clone()) {
-            Ok(cookies) => {
-                let names: Vec<&str> = cookies.iter().map(|c| c.name()).collect();
-                tracing::info!(
-                    step = step,
-                    origin = %origin,
-                    count = names.len(),
-                    names = ?names,
-                    "webview cookie names for origin"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    step = step,
-                    origin = %origin,
-                    error = ?err,
-                    "failed to read webview cookies for diagnostic dump"
-                );
-            }
-        }
-    }
-}
-
-/// Diagnostic — dump every unexpired cookie in `client`'s jar to the
-/// tracing pipeline as structured `info!` records, one per cookie
-/// plus a summary line.
-///
-/// # Why this exists
-///
-/// Live test 2026-04-18 surfaced a failure mode where the GamePass
-/// WebView received a cookie seed (`seeded=2 failed=0` in the
-/// existing [`super::auth::open_gamepass_window`] summary log) but
-/// beanfun's `return.aspx` still rejected the OAuth round-trip with
-/// `Get SecretCode Success(…) but get data fail: (0) No such auth
-/// key and secret code.` — meaning the *wrong* set of session
-/// cookies got seeded, not that seeding itself failed. The CP3-era
-/// summary log only counts cookies, which can't distinguish
-/// "two host-only cookies on `tw.newlogin.beanfun.com`" (the WPF
-/// reference's `CookieContainer.GetCookies(tw.beanfun.com)` filter
-/// would have dropped these) from "two parent-domain cookies on
-/// `.beanfun.com`" (the shape WPF actually seeds).
-///
-/// This helper logs per-cookie attributes — **including the
-/// `CookieDomain` enum** from `cookie_store` which is the exact
-/// distinction we need for the host-only vs subdomain-match
-/// triage — so a live test trace is enough to tell the two
-/// failure modes apart without a debugger attach.
-///
-/// # Call sites
-///
-/// Invoked twice on the GamePass flow for cross-verification:
-///
-/// 1. [`login_gamepass_start`] — right after `get_session_key`
-///    returns. Captures what the portal's redirect chain left
-///    behind in the client jar (the "what WPF's `bfClient` would
-///    be holding at this point" snapshot).
-/// 2. [`open_gamepass_window`] — right before the WebView cookie
-///    seed runs. Captures what we actually hand off to the WebView.
-///
-/// Both dumps should be identical in the happy path (no HTTP
-/// happens between them), but pinning both makes any unexpected
-/// state change (cookie expiry, jar corruption) obvious and
-/// localises the blame.
-///
-/// # Logged fields
-///
-/// Per cookie: `name`, `domain` (the `CookieDomain` enum), `path`
-/// (the `CookiePath` enum), `secure`, `http_only`, `same_site`.
-/// The raw cookie `value` is **intentionally not** logged — session
-/// cookies are credentials-equivalent and structured log sinks
-/// (file, Tauri console, Sentry breadcrumbs) would capture them.
-///
-/// Summary: total unexpired cookie count.
-fn trace_cookie_jar(step: &'static str, client: &BeanfunClient) {
-    let store = client.cookie_store();
-    let guard = match store.lock() {
-        Ok(g) => g,
-        Err(err) => {
-            tracing::warn!(
-                step = step,
-                error = ?err,
-                "cookie store mutex poisoned; skipping jar dump"
-            );
-            return;
-        }
-    };
-
-    let mut count = 0usize;
-    for cookie in guard.iter_unexpired() {
-        // `cookie.domain` / `cookie.path` are the `cookie_store::Cookie`
-        // struct fields (CookieDomain / CookiePath enums) — NOT the
-        // `RawCookie::domain()` / `RawCookie::path()` methods reached
-        // through Deref. The enum form is what this dump exists for:
-        // it distinguishes `HostOnly(host)` (no `Domain` attribute on
-        // the `Set-Cookie`; pinned to the request host) from
-        // `Suffix(host)` (explicit `Domain` attribute; matches host +
-        // subdomains), which is exactly the discrimination that
-        // surfaced the 2026-04-18 seed-fail regression. The method
-        // form would have collapsed both to `Option<&str>` — `None`
-        // for host-only — and hidden the distinction.
-        tracing::info!(
-            step = step,
-            name = cookie.name(),
-            domain = ?cookie.domain,
-            path = ?cookie.path,
-            secure = cookie.secure().unwrap_or(false),
-            http_only = cookie.http_only().unwrap_or(false),
-            same_site = ?cookie.same_site(),
-            "cookie jar entry"
-        );
-        count += 1;
-    }
-
-    tracing::info!(step = step, total = count, "cookie jar dump complete");
 }
 
 /// Tauri event-driven worker that runs on every WebView page-load
@@ -1668,6 +1513,7 @@ async fn handle_gamepass_page_load<R: tauri::Runtime>(
     app: AppHandle<R>,
     window: WebviewWindow<R>,
     url: Url,
+    previous: &[String],
 ) {
     let state: State<'_, AppState> = app.state::<AppState>();
 
@@ -1693,13 +1539,6 @@ async fn handle_gamepass_page_load<R: tauri::Runtime>(
         }
     };
 
-    // Issue #296 diagnostic — dump the WebView's cookie names on EVERY
-    // page load (this runs *before* the completion-URL filter below so
-    // it also fires on the `Login/Index` entry page). A re-login that
-    // shows a stale `bfWebToken` here means the pre-seed beanfun cookie
-    // clear in `open_gamepass_window` did not take effect.
-    trace_webview_cookies("GamepassPageLoad.WebViewCookies", &window);
-
     if !should_try_gamepass_completion(&url) {
         tracing::info!(
             step = "GamepassPageLoad.SkipUrl",
@@ -1710,14 +1549,19 @@ async fn handle_gamepass_page_load<R: tauri::Runtime>(
     }
 
     let mut harvest_errors = 0usize;
+    let mut portal_tokens = Vec::new();
     for raw_origin in GAMEPASS_HARVEST_URLS {
         let origin = parse_harvest_url(raw_origin);
         match window.cookies_for_url(origin.clone()) {
-            Ok(cookies) => inject_webview_cookies(&client, &origin, cookies),
-            Err(err) => {
+            Ok(cookies) => {
+                if same_origin(&origin, &client.config().endpoints.portal_base) {
+                    portal_tokens = web_tokens(&cookies);
+                }
+                inject_webview_cookies(&client, &origin, cookies);
+            }
+            Err(_) => {
                 harvest_errors += 1;
                 tracing::warn!(
-                    error = ?err,
                     origin = %origin,
                     step = "GamepassHarvest",
                     "failed to read webview cookies; continuing with other origins"
@@ -1763,11 +1607,21 @@ async fn handle_gamepass_page_load<R: tauri::Runtime>(
         return;
     };
 
+    if !fresh_webview_token(&session.web_token, &portal_tokens, previous) {
+        return;
+    }
+
     // Atomic CAS against the pending slot: two overlapping page-load
     // ticks would both pass every preceding check, so the sole
     // serialisation point is the `take()` — whichever tick wins the
     // write lock first takes ownership of the completion.
-    if state.pending_gamepass.write().await.take().is_none() {
+    if state
+        .pending_gamepass
+        .write()
+        .await
+        .take_if(|p| p.skey == skey)
+        .is_none()
+    {
         tracing::info!(
             step = "GamepassCompletion.RaceLost",
             "pending_gamepass already taken by a concurrent tick; skipping emit"
@@ -1840,7 +1694,7 @@ async fn handle_gamepass_window_destroyed<R: tauri::Runtime>(app: AppHandle<R>) 
 /// - **TW only.** Mirrors [`login_qr_start`]: the WPF
 ///   `MainWindow.xaml.cs::loginMethodInit` (L1099-1114) hides the
 ///   `btn_GamePass` button under HK, and the GamePass WebView path
-///   hardcodes the TW `login.beanfun.com/GP/GPLoginInfo.aspx` host.
+///   starts at the official TW login index.
 ///   Non-TW callers receive `auth.gamepass_unsupported_region`
 ///   (mapped from [`LoginError::GamepassUnsupportedRegion`]) before
 ///   any HTTP traffic / window allocation.
@@ -1944,6 +1798,8 @@ pub async fn login_gamepass_start<R: tauri::Runtime>(
     *state.pending_totp.write().await = None;
     *state.pending_qr.write().await = None;
     *state.pending_gamepass.write().await = None;
+    *state.pending_tw_login.write().await = None;
+    *state.pending_verify.write().await = None;
 
     let client = BeanfunClient::new(ClientConfig::for_region(region))?;
     let skey = get_session_key(&client).await?;
@@ -1953,13 +1809,6 @@ pub async fn login_gamepass_start<R: tauri::Runtime>(
         region = ?client.config().region,
         "GamePass session key acquired; pending_gamepass populated, awaiting open_gamepass_window"
     );
-
-    // Live-test diagnostic (2026-04-18) — dump what the portal's
-    // redirect chain left behind in the jar so we can diagnose the
-    // "Get SecretCode Success(…) but get data fail: (0) No such
-    // auth key and secret code." failure mode against the WPF
-    // reference seed set. See [`trace_cookie_jar`] docblock.
-    trace_cookie_jar("GamepassStart.JarDump", &client);
 
     *state.pending_gamepass.write().await = Some(PendingGamepass::new(client, skey));
     Ok(())
@@ -1975,18 +1824,21 @@ pub async fn login_gamepass_start<R: tauri::Runtime>(
 /// (`Beanfun\Windows\GamePassBrowser.xaml.cs` L31-40):
 ///
 /// ```text
-/// https://login.beanfun.com/Login/Index?pSKey={skey}
+/// https://login.games.gamania.com/Login/Index?pSKey={skey}
 /// ```
 ///
 /// Factored into a helper so the unit tests can assert the URL
 /// shape without standing up a real WebView.
 fn build_gamepass_login_url(skey: &str) -> Result<Url, CommandError> {
-    let mut url = Url::parse("https://login.beanfun.com/Login/Index").map_err(|e| {
-        CommandError::new(
-            "ui.window_create_failed",
-            format!("Failed to construct GamePass login URL: {e}"),
-        )
-    })?;
+    let mut url = Endpoints::tw()
+        .login_base
+        .join("Login/Index")
+        .map_err(|e| {
+            CommandError::new(
+                "ui.window_create_failed",
+                format!("Failed to construct GamePass login URL: {e}"),
+            )
+        })?;
     url.query_pairs_mut().append_pair("pSKey", skey);
     Ok(url)
 }
@@ -2017,7 +1869,7 @@ fn build_gamepass_login_url(skey: &str) -> Result<Url, CommandError> {
 ///
 /// - Creates a single [`tauri::WebviewWindow`] labelled
 ///   [`GAMEPASS_WINDOW_LABEL`], navigating to
-///   `https://login.beanfun.com/Login/Index?pSKey={skey}`.
+///   `https://login.games.gamania.com/Login/Index?pSKey={skey}`.
 /// - Injects [`GAMEPASS_AUTOCLICK_JS`] into every page the WebView
 ///   loads — harmless on non-GamePass pages (the `querySelector`
 ///   returns `null`).
@@ -2096,11 +1948,15 @@ pub async fn open_gamepass_window<R: tauri::Runtime>(
 
     let login_url = build_gamepass_login_url(&skey)?;
 
+    // A shared WebView profile can retain a previous portal cookie
+    // after a failed or delayed clear. Snapshot before navigating.
+    let initial_tokens = Arc::new(std::sync::OnceLock::<Vec<String>>::new());
+    let before_navigation = Arc::clone(&initial_tokens);
     let app_for_page_load = app.clone();
     let app_for_destroyed = app.clone();
 
     // ── Build with `about:blank` so the **first** real network
-    // request is the one to `login.beanfun.com/Login/Index?pSKey=…`
+    // request is the one to `login.games.gamania.com/Login/Index?pSKey=…`
     // AFTER we've seeded the session cookies.
     //
     // WPF parity: `GamePassBrowser.xaml.cs::OnWebViewReady` L66-77
@@ -2145,11 +2001,14 @@ pub async fn open_gamepass_window<R: tauri::Runtime>(
         if payload.event() != PageLoadEvent::Finished {
             return;
         }
+        let Some(previous) = initial_tokens.get().cloned() else {
+            return;
+        };
         let app = app_for_page_load.clone();
         let window = window.clone();
         let url = payload.url().clone();
         tauri::async_runtime::spawn(async move {
-            handle_gamepass_page_load(app, window, url).await;
+            handle_gamepass_page_load(app, window, url, &previous).await;
         });
     })
     .build()
@@ -2194,14 +2053,6 @@ pub async fn open_gamepass_window<R: tauri::Runtime>(
         );
         crate::commands::cookie_native::register_new_window_handler(window.as_ref());
     }
-
-    // Live-test diagnostic (2026-04-18) — dump the jar state a
-    // second time, right before we iterate it to seed the WebView.
-    // See [`trace_cookie_jar`] docblock for the rationale; between
-    // this and the `GamepassStart.JarDump` in [`login_gamepass_start`]
-    // any unexpected mutation (cookie expiry, concurrent jar write
-    // from another tauri task) becomes obvious.
-    trace_cookie_jar("GamepassWebViewSeed.JarDump", &client);
 
     // ── Reset the beanfun cookies in the shared WebView2 store, then
     // seed the fresh session cookies (issue #296).
@@ -2272,13 +2123,10 @@ pub async fn open_gamepass_window<R: tauri::Runtime>(
     {
         let mut seed_failures = 0usize;
         let seeded = seed_webview_cookies_from_client(&client, |cookie| {
-            if let Err(err) = window.set_cookie(cookie.clone()) {
+            if window.set_cookie(cookie.clone()).is_err() {
                 seed_failures += 1;
                 tracing::warn!(
                     step = "GamepassWebViewSeed.CookieError",
-                    cookie_name = %cookie.name(),
-                    cookie_domain = ?cookie.domain(),
-                    error = ?err,
                     "failed to seed cookie into GamePass WebView; continuing with remaining cookies"
                 );
             }
@@ -2300,16 +2148,23 @@ pub async fn open_gamepass_window<R: tauri::Runtime>(
     // ── Navigate to the real login URL. From here on the page-load
     // handler drives completion (same as before).
     //
-    // Live-test diagnostic (2026-04-18) — emit the composed login
-    // URL (hence the resolved `pSKey`) right before navigate so the
-    // trace can correlate "which seed state went with which pSKey"
-    // when multiple attempts interleave in one operator log.
+    let cookies = window
+        .cookies_for_url(client.config().endpoints.portal_base.clone())
+        .map_err(|_| {
+            let _ = window.close();
+            CommandError::new(
+                "auth.gamepass_cookie_harvest_failed",
+                "Unable to check the GamePass session before login.",
+            )
+        })?;
+    let _ = before_navigation.set(web_tokens(&cookies));
+
     tracing::info!(
         step = "GamepassWebViewNavigate",
         url = %redact_url_query(&login_url),
         "navigating GamePass WebView to login URL after cookie seed"
     );
-    if let Err(err) = window.navigate(login_url.clone()) {
+    if window.navigate(login_url.clone()).is_err() {
         // Navigation failed — the WebView is stranded on
         // `about:blank`. Clear the pending slot ourselves so the
         // Destroyed hook doesn't fire a spurious
@@ -2320,7 +2175,7 @@ pub async fn open_gamepass_window<R: tauri::Runtime>(
         let _ = window.close();
         return Err(CommandError::new(
             "ui.gamepass_navigate_failed",
-            format!("Failed to navigate GamePass webview to login URL: {err}"),
+            "Failed to navigate GamePass webview to login URL.",
         ));
     }
 
@@ -2381,7 +2236,7 @@ pub async fn open_recaptcha_window<R: tauri::Runtime>(
     }
 
     // Same `Login/Index?pSKey=…` origin the login POSTs ran against — the
-    // reCAPTCHA token is origin-locked to `login.beanfun.com` (task spec §1).
+    // reCAPTCHA token is origin-locked to `login.games.gamania.com` (task spec §1).
     let login_url = build_gamepass_login_url(&skey)?;
     let harvest_js = build_recaptcha_harvest_script(step);
 
@@ -2497,11 +2352,11 @@ pub async fn open_recaptcha_window<R: tauri::Runtime>(
         });
     }
 
-    if let Err(err) = window.navigate(login_url.clone()) {
+    if window.navigate(login_url.clone()).is_err() {
         let _ = window.close();
         return Err(CommandError::new(
             "ui.recaptcha_navigate_failed",
-            format!("Failed to navigate reCAPTCHA webview: {err}"),
+            "Failed to navigate reCAPTCHA webview.",
         ));
     }
 
@@ -2544,15 +2399,12 @@ pub async fn open_recaptcha_window<R: tauri::Runtime>(
                 return;
             };
             let Ok(url) = win.url() else { continue };
-            let Some(fragment) = url.fragment() else {
-                continue;
-            };
-            if let Some((frag_step, token)) = parse_mltoken_fragment(fragment) {
+            if let Some(token) = recaptcha_token_for_page(&url, &login_url, step) {
                 token_captured.store(true, Ordering::SeqCst);
                 let _ = poll_app.emit(
                     RECAPTCHA_TOKEN_EVENT,
                     RecaptchaTokenPayload {
-                        step: frag_step.as_wire(),
+                        step: step.as_wire(),
                         token,
                     },
                 );
@@ -2685,6 +2537,14 @@ pub enum VerifySubmit {
     },
 }
 
+async fn verification_client(state: &AppState) -> Result<BeanfunClient, LoginError> {
+    if let Some(pending) = state.pending_tw_login.read().await.as_ref() {
+        return Ok(pending.client.clone());
+    }
+    // HK regular and TOTP do not park a TW continuation.
+    BeanfunClient::new(ClientConfig::for_region(LoginRegion::HK))
+}
+
 /// Fetch the AdvanceCheck.aspx page and park the verify
 /// continuation on [`AppState::pending_verify`].
 ///
@@ -2692,8 +2552,7 @@ pub enum VerifySubmit {
 ///
 /// - `advance_check_url` — optional override URL (typically the one
 ///   carried by the prior `auth.advance_check_required` error's
-///   `details.url`). `None` falls back to the static TW URL (same
-///   fallback semantics as the service-layer fn).
+///   `details.url`). `None` selects the regional default.
 ///
 /// # Side effects
 ///
@@ -2703,11 +2562,8 @@ pub enum VerifySubmit {
 /// - Does **not** touch `pending_totp` / `pending_qr`: a verify flow
 ///   is orthogonal to login (see [`PendingVerify`] docs).
 ///
-/// # Why mint a fresh client?
-///
-/// See [`PendingVerify`] — verify lives on its own cookie jar so the
-/// backend never holds a plaintext password across the verify
-/// round-trips, and so a re-run produces deterministic state.
+/// TW resumes the pending regular login with the same jar and nonce.
+/// HK has no pending TW login and retains its legacy verification origin.
 #[tauri::command]
 #[specta::specta]
 pub async fn get_verify_page_info(
@@ -2716,11 +2572,7 @@ pub async fn get_verify_page_info(
 ) -> Result<VerifyPage, CommandError> {
     *state.pending_verify.write().await = None;
 
-    // AdvanceCheck.aspx always lives on the TW newlogin host —
-    // the service-layer helper ignores the client's region, but
-    // using a TW-configured client here keeps every other URL it
-    // dereferences (for e.g. error paths) consistent with the flow.
-    let client = BeanfunClient::new(ClientConfig::for_region(LoginRegion::TW))?;
+    let client = verification_client(&state).await?;
     let info = get_verify_page_info_service(&client, advance_check_url.as_deref()).await?;
 
     let payload = VerifyPage {
@@ -2919,11 +2771,67 @@ mod tests {
     }
 
     #[test]
+    fn recaptcha_tokens_must_match_the_current_form_and_step() {
+        let expected = build_gamepass_login_url("current").unwrap();
+        let step = RecaptchaStep::AccountLogin;
+        let mut callback = expected.clone();
+        callback.set_fragment(Some("mltoken=login~solved"));
+        assert_eq!(
+            recaptcha_token_for_page(&callback, &expected, step).as_deref(),
+            Some("solved")
+        );
+        assert!(
+            recaptcha_token_for_page(&callback, &expected, RecaptchaStep::CheckAccount).is_none()
+        );
+        assert!(recaptcha_token_for_page(
+            &callback,
+            &build_gamepass_login_url("old").unwrap(),
+            step
+        )
+        .is_none());
+        callback
+            .set_host(Some("login.games.gamania.com.example.org"))
+            .unwrap();
+        assert!(recaptcha_token_for_page(&callback, &expected, step).is_none());
+        assert!(build_recaptcha_harvest_script(step).contains(TW_LOGIN));
+    }
+
+    #[test]
     fn parse_mltoken_fragment_rejects_malformed_input() {
         assert!(parse_mltoken_fragment("mltoken=login~").is_none()); // empty token
         assert!(parse_mltoken_fragment("mltoken=bogus~tok").is_none()); // bad step
         assert!(parse_mltoken_fragment("login~tok").is_none()); // no prefix
         assert!(parse_mltoken_fragment("mltoken=logintok").is_none()); // no separator
+    }
+
+    #[tokio::test]
+    async fn verification_reuses_tw_cookies_and_keeps_hk_on_legacy_auth() {
+        let app = empty_state();
+        let hk = verification_client(&app).await.unwrap();
+        assert_eq!(
+            hk.config().endpoints.newlogin_base,
+            Endpoints::hk().newlogin_base
+        );
+
+        let client = BeanfunClient::new(ClientConfig::default()).unwrap();
+        let jar = client.cookie_store();
+        *app.pending_tw_login.write().await = Some(PendingTwLogin {
+            client,
+            ctx: crate::services::beanfun::login::TwLoginContext {
+                skey: "test".into(),
+                verification_token: "form".into(),
+                index_url: build_gamepass_login_url("test").unwrap().into(),
+            },
+            account: String::new(),
+            password: String::new(),
+            step: RecaptchaStep::AccountLogin,
+        });
+        let verify = verification_client(&app).await.unwrap();
+        assert!(Arc::ptr_eq(&verify.cookie_store(), &jar));
+        assert_eq!(
+            verify.config().endpoints.newlogin_base,
+            Endpoints::tw().newlogin_base
+        );
     }
 
     // ── Session keep-alive (run_ping_loop) ────────────────────────
@@ -3004,13 +2912,13 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(302)
                     .append_header("Set-Cookie", format!("bfWebToken={web_token}; Path=/;"))
-                    .append_header("Location", format!("{}/after", server.uri())),
+                    .append_header("Location", format!("{}/index.aspx", server.uri())),
             )
             .mount(server)
             .await;
 
         Mock::given(wm_method("GET"))
-            .and(wm_path("/after"))
+            .and(wm_path("/index.aspx"))
             .respond_with(ResponseTemplate::new(200).set_body_string("done"))
             .mount(server)
             .await;
@@ -3652,7 +3560,7 @@ mod tests {
     // ── build_gamepass_login_url ──────────────────────────────────
 
     /// URL must match WPF `GamePassBrowser.OnLoaded` L31-40
-    /// verbatim: `login.beanfun.com/Login/Index?pSKey=<skey>`. A
+    /// verbatim: `login.games.gamania.com/Login/Index?pSKey=<skey>`. A
     /// drift in host / path would silently redirect to a page the
     /// auto-click script can't find `a.use-gama-pass` on, hanging
     /// the flow forever.
@@ -3661,7 +3569,7 @@ mod tests {
         let url = build_gamepass_login_url("SKEY_ABC").expect("url builds");
 
         assert_eq!(url.scheme(), "https", "must be HTTPS");
-        assert_eq!(url.host_str(), Some("login.beanfun.com"));
+        assert_eq!(url.host_str(), Some("login.games.gamania.com"));
         assert_eq!(url.path(), "/Login/Index");
         let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(params.get("pSKey").map(String::as_str), Some("SKEY_ABC"));
@@ -3692,16 +3600,27 @@ mod tests {
     // ── should_try_gamepass_completion ────────────────────────────
 
     #[test]
-    fn should_try_completion_accepts_wpf_portal_landing_urls() {
+    fn gamepass_accepts_only_a_new_token_visible_on_the_portal() {
+        let previous = vec!["old".to_owned()];
+        let current = vec!["new".to_owned()];
+        assert!(fresh_webview_token("new", &current, &previous));
+        assert!(!fresh_webview_token("old", &previous, &previous));
+        assert!(!fresh_webview_token("new", &[], &previous));
+        assert!(!fresh_webview_token("unrelated", &current, &previous));
+    }
+
+    #[test]
+    fn should_try_completion_accepts_tw_portal_landing_urls() {
         // These are the canonical shapes WPF's NavigationCompleted
         // handler (GamePassBrowser.xaml.cs L63-75) would fire
         // completion on — a regression here means a real login
         // stops resolving.
         for url in [
-            "https://tw.beanfun.com/beanfun_block/bflogin/return.aspx",
-            "https://tw.beanfun.com/index.aspx",
-            "https://login.beanfun.com/GP/SendLogin.aspx?foo=bar",
-            "https://tw.newlogin.beanfun.com/Login/index.aspx",
+            "https://tw.games.gamania.com/beanfun_block/bflogin/return.aspx",
+            "https://tw.games.gamania.com/index.aspx",
+            "https://login.games.gamania.com/Login/SendLogin?foo=bar",
+            "https://tw.games.gamania.com/",
+            "https://tw.games.gamania.com/TW/Index.aspx",
         ] {
             let parsed = Url::parse(url).expect(url);
             assert!(
@@ -3718,8 +3637,19 @@ mod tests {
         // cookies_for_url x 3 round-trip per tick without producing
         // a session. Stays aligned with WPF behaviour.
         for url in [
-            "https://login.beanfun.com/Login/Index?pSKey=abc",
+            "https://login.games.gamania.com/Login/Index?pSKey=abc",
             "https://gamepass.beanfun.com/oauth/authorize",
+            "https://tw.beanfun.com/index.aspx",
+            "http://tw.games.gamania.com/",
+            "https://tw.games.gamania.com:8080/index.aspx",
+            "https://user@tw.games.gamania.com/",
+            "https://tw.games.gamania.com.evil.example/index.aspx",
+            "https://auth.games.gamania.com/Login/index.aspx",
+            "https://tw.games.gamania.com/beanfun_block/bflogin/default.aspx",
+            "https://tw.games.gamania.com/TW/BlockIPMessage.htm",
+            "https://login.games.gamania.com/ErrorHandler?next=/Login/SendLogin",
+            "https://tw.games.gamania.com/error/index.aspx",
+            "https://tw.games.gamania.com/?ErrorCode=AUCB001",
             "https://some.cdn.example.com/captcha.png",
             "about:blank",
         ] {
@@ -3733,11 +3663,6 @@ mod tests {
 
     #[test]
     fn should_try_completion_rejects_foreign_hosts_with_completion_markers_in_path() {
-        // A malicious / mis-served page hosting the marker string
-        // on a non-beanfun domain must NOT trigger completion — the
-        // `host.ends_with("beanfun.com")` guard is the real anchor
-        // of the filter. Guards against a regression that strips
-        // the host check for "simplicity".
         let parsed = Url::parse("https://evil.example.com/return.aspx").expect("valid parse");
         assert!(
             !should_try_gamepass_completion(&parsed),
@@ -3757,19 +3682,15 @@ mod tests {
             let url = parse_harvest_url(raw);
             assert_eq!(url.scheme(), "https", "{raw} must be HTTPS");
             assert!(
-                url.host_str().is_some_and(|h| h.ends_with("beanfun.com")),
-                "{raw} must be on beanfun.com",
+                url.host_str()
+                    .is_some_and(|h| h.ends_with(".games.gamania.com")),
+                "{raw} must use the TW sign-in domain",
             );
         }
     }
 
-    /// Beyond validity, the set must match WPF's
-    /// `TryCompleteLogin` L123-138 verbatim — the three hosts the
-    /// reference client polls for cookies. A drift (e.g. dropping
-    /// `newlogin`) would break completion on flows where
-    /// `bfWebToken` first surfaces on that host.
     #[test]
-    fn harvest_urls_match_the_wpf_reference_set() {
+    fn harvest_urls_match_the_tw_session_origins() {
         let hosts: Vec<String> = GAMEPASS_HARVEST_URLS
             .iter()
             .map(|raw| {
@@ -3781,13 +3702,13 @@ mod tests {
             })
             .collect();
 
-        assert!(hosts.iter().any(|h| h == "tw.beanfun.com"));
-        assert!(hosts.iter().any(|h| h == "login.beanfun.com"));
-        assert!(hosts.iter().any(|h| h == "tw.newlogin.beanfun.com"));
+        assert!(hosts.iter().any(|h| h == "tw.games.gamania.com"));
+        assert!(hosts.iter().any(|h| h == "login.games.gamania.com"));
+        assert!(hosts.iter().any(|h| h == "auth.games.gamania.com"));
         assert_eq!(
             hosts.len(),
             3,
-            "harvest list must be exactly the WPF-parity three hosts",
+            "harvest list must contain only the three TW session hosts",
         );
     }
 
@@ -3832,7 +3753,8 @@ mod tests {
 
     #[test]
     fn redact_url_query_strips_query_string() {
-        let url = Url::parse("https://login.beanfun.com/Login/Index?pSKey=SECRET123").unwrap();
+        let url =
+            Url::parse("https://login.games.gamania.com/Login/Index?pSKey=SECRET123").unwrap();
         let redacted = redact_url_query(&url);
         assert!(
             !redacted.contains("SECRET123"),
@@ -3843,16 +3765,16 @@ mod tests {
             "must indicate redaction, got: {redacted}",
         );
         assert!(
-            redacted.contains("login.beanfun.com/Login/Index"),
+            redacted.contains("login.games.gamania.com/Login/Index"),
             "host and path must be preserved, got: {redacted}",
         );
     }
 
     #[test]
     fn redact_url_query_preserves_url_without_query() {
-        let url = Url::parse("https://tw.beanfun.com/index.aspx").unwrap();
+        let url = Url::parse("https://tw.games.gamania.com/index.aspx").unwrap();
         let redacted = redact_url_query(&url);
-        assert_eq!(redacted, "https://tw.beanfun.com/index.aspx");
+        assert_eq!(redacted, "https://tw.games.gamania.com/index.aspx");
     }
 
     // ── Event name wire-strings ───────────────────────────────────

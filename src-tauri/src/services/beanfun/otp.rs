@@ -29,16 +29,10 @@
 //!
 //! | Region | Host (`loginHost` in WPF L26-31) |
 //! |--------|----------------------------------|
-//! | TW     | `tw.newlogin.beanfun.com`        |
+//! | TW     | `auth.games.gamania.com`        |
 //! | HK     | `login.hk.beanfun.com`           |
 //!
-//! Our existing [`super::Endpoints`] schema has `newlogin_base` (which
-//! always points at TW, by design — see the [`super::Endpoints`] doc for
-//! why) and `login_base` (TW = `login.beanfun.com`, HK =
-//! `login.hk.beanfun.com`). The OTP step 2 host happens to align with
-//! `newlogin_url` for TW and `login_url` for HK, so we branch on
-//! [`super::LoginRegion`] inside `step_2_get_secret_code` rather than
-//! adding a fourth base URL to `Endpoints` for this single call.
+//! Step 2 uses the TW identity origin or the original HK login origin.
 //!
 //! For wiremock-based integration tests this is transparent — the test
 //! harness routes both `login_base` and `newlogin_base` at the same
@@ -152,7 +146,6 @@ use regex::Regex;
 
 use crate::core::launch_data::{decode_launch_data, LaunchPayload, LegacyOtpParams};
 use crate::core::parser::{capture_first, extract_service_account_create_time};
-use crate::core::redact::scrub;
 use crate::core::time::{dt_compact_now, dt_iso_now};
 use crate::core::wcdes::decrypt_hex;
 use crate::services::beanfun::account::ServiceAccount;
@@ -302,36 +295,15 @@ pub async fn get_otp(
     result
 }
 
-/// Report a step 5 failure without putting the user's password in the
-/// log.
-///
-/// [`LoginError::OtpDecryptionFailed`] is the one failure that arrives
-/// holding a *successful* `1;…` envelope — its payload carries the live
-/// OTP key and ciphertext, which must never be written down. Every
-/// other variant carries only a rejection message.
-///
-/// That message is server-controlled and could echo back a parameter we
-/// sent, so it goes through [`scrub`] even though its field name is
-/// outside the leak guard's list. `scrub` only rewrites
-/// credential-shaped `k=v` pairs, leaving a plain rejection like
-/// `0;  Query String Error` intact.
-///
-/// Both `GET` routes share this rather than each keeping a copy: the
-/// rule about the success envelope is exactly the kind that gets fixed
-/// in one place and left wrong in the other. `route` says which one is
-/// speaking, which the shared message otherwise loses.
+/// OTP responses and server errors can contain a live token or echo a
+/// request parameter. Record only the type of failure and redacted URL.
 fn log_step_5_failure(err: &LoginError, route: &str, url: &str, envelope: &str) {
-    let raw_response = match err {
-        LoginError::OtpDecryptionFailed { .. } => "<redacted: success envelope>".to_owned(),
-        _ => scrub(envelope),
-    };
     tracing::warn!(
-        error = %err,
+        decryption_failed = matches!(err, LoginError::OtpDecryptionFailed { .. }),
         route,
         request_url = %redact_otp_url(url),
-        raw_response,
-        raw_response_len = envelope.len(),
-        "OTP step 5 failed — server response logged for diagnosis"
+        response_len = envelope.len(),
+        "OTP step 5 failed"
     );
 }
 
@@ -779,9 +751,6 @@ async fn step_5_post_otp_v2(
     let parsed: OtpV2Response = serde_json::from_str(&body).map_err(|_| {
         tracing::warn!(
             body_len = body.len(),
-            // Byte-slicing the body directly would panic on a preview
-            // boundary that lands mid-codepoint.
-            body_preview = %scrub(&snippet_for_diagnostics(&body)),
             "get_webstart_otp_v2.ashx returned a body that is not the expected JSON"
         );
         LoginError::OtpEmptyResponse
@@ -1661,7 +1630,7 @@ mod tests {
             sauthtype: None,
         };
         let step1 = Step1Data {
-            page_url: "https://tw.beanfun.com/beanfun_block/game_zone/game_start_step2.aspx"
+            page_url: "https://tw.games.gamania.com/beanfun_block/game_zone/game_start_step2.aspx"
                 .to_string(),
             long_polling_key: "LPK".to_string(),
             unk_data: None,

@@ -142,6 +142,7 @@ import ServiceAccountInfo from '../windows/ServiceAccountInfo.vue'
 import ToolsDialogStack from '../windows/ToolsDialogStack.vue'
 import UnconnectedGameAddAccount from '../windows/UnconnectedGame_AddAccount.vue'
 import UnconnectedGameChangePassword from '../windows/UnconnectedGame_ChangePassword.vue'
+import { TW_PORTAL } from '../constants/login'
 import { TOOLS_GAME_CODES } from '../constants/tools'
 import { CLASSIC_ELIGIBLE_GAME_CODES } from '../constants/classic'
 import TitleBar from '../components/TitleBar.vue'
@@ -451,12 +452,12 @@ async function handleLogout(): Promise<void> {
  * WPF `Pages/AccountList.xaml.cs::btn_Customerservice_Click`
  * L190-202 byte-for-byte:
  *
- * - **TW** → `https://tw.beanfun.com/customerservice/www/main.aspx`
+ * - **TW** → `https://tw.games.gamania.com/customerservice/www/main.aspx`
  * - **HK** → `https://bfweb.hk.beanfun.com/newfaq/service_newBF.aspx`
  *
  * Frozen at module scope so the test surface can grep the
  * literal URL strings without re-mounting; both targets are
- * inside the `*.beanfun.com` allowlist (see
+ * inside the in-app browser allowlist (see
  * `src-tauri/src/commands/web_browser.rs::is_allowed_host`) so
  * the in-app webview path always wins — no system-browser
  * fallback expected in production.
@@ -473,7 +474,7 @@ async function handleLogout(): Promise<void> {
  * IPC command just to interpolate a region into a static string.
  */
 const CUSTOMER_SERVICE_URLS: Readonly<Record<LoginRegion, string>> = Object.freeze({
-  TW: 'https://tw.beanfun.com/customerservice/www/main.aspx',
+  TW: `${TW_PORTAL}/customerservice/www/main.aspx`,
   HK: 'https://bfweb.hk.beanfun.com/newfaq/service_newBF.aspx',
 })
 

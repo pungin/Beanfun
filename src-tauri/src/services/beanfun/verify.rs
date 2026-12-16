@@ -4,7 +4,7 @@
 //! Triggered when [`super::LoginError::AdvanceCheckRequired`] surfaces
 //! mid-login: the server demands the user solve a captcha + re-enter a
 //! second authentication factor (email / SMS code) on
-//! `https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx`
+//! `https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx`
 //! before account_login can succeed.
 //!
 //! ```text
@@ -13,39 +13,8 @@
 //!   3. POST AdvanceCheck.aspx                 -> classified outcome (success / server msg / wrong captcha / wrong auth info)
 //! ```
 //!
-//! # Region routing: always TW newlogin host (matches WPF byte-for-byte)
-//!
-//! All three endpoints — `AdvanceCheck.aspx` GET, `BotDetectCaptcha.ashx`
-//! GET, `AdvanceCheck.aspx` POST — target `tw.newlogin.beanfun.com`
-//! regardless of the calling client's [`super::LoginRegion`]. This
-//! mirrors WPF (`BeanfunClient.Verify.cs` L23-25 / L43-45 / L90-92,
-//! plus `MainWindow.xaml.cs::reLoadVerifyPage` L797-803 which strips
-//! and re-prepends the TW host onto the form action) verbatim, and
-//! relies on the existing [`super::Endpoints::hk()`] invariant that
-//! `newlogin_base = https://tw.newlogin.beanfun.com/`. The internal
-//! `newlogin_url(...)` URL helper on [`BeanfunClient`] therefore
-//! lands on the same TW host an HK WPF client would hit.
-//!
-//! HK is **not** rejected up front. Both HK Regular (L249 in
-//! `BeanfunClient.Login.cs`) and HK TOTP (L361) raise
-//! `LoginAdvanceCheck` when the server response contains
-//! `RELOAD_CAPTCHA_CODE` + `alert` — that signal originates server-side,
-//! so the server expects clients to reach for the verify flow, exactly
-//! as the TW account_login `resultCode = 2` branch (L187) does. WPF
-//! has run this code path against HK sessions in production for years;
-//! we preserve 1:1 functional parity here rather than second-guessing
-//! the server's contract. Whether the HK session cookie is actually
-//! accepted on the TW newlogin host is decided by the server: if the
-//! HTML it returns lacks the expected hidden fields, we surface a
-//! typed `VerifyMissing*` error (same observable outcome as a WPF
-//! "VerifyNoViewstate" / "VerifyNoEventvalidation").
-//!
-//! Asymmetry that *is* preserved between regions:
-//! [`LoginError::AdvanceCheckRequired::url`] is `Some(_)` only on TW
-//! `account_login resultCode == 2` (WPF L186). HK paths leave it as
-//! `None`, which routes [`get_verify_page_info`] through the static
-//! TW fallback URL — exactly what `BeanfunClient.Verify.cs` L23-25
-//! does when `advanceCheckUrl` is empty.
+//! TW verification stays on the configured identity origin. HK retains the
+//! legacy newlogin endpoint for regular and TOTP challenges.
 //!
 //! # State model
 //!
@@ -89,12 +58,13 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
-use reqwest::Response;
+use reqwest::{header, Response};
+use url::Url;
 
 use crate::core::parser::{capture_first, extract_viewstate};
-use crate::services::beanfun::client::BeanfunClient;
+use crate::services::beanfun::client::{same_origin, BeanfunClient};
 use crate::services::beanfun::error::LoginError;
-use crate::services::beanfun::login::ensure_success;
+use crate::services::beanfun::login::{ensure_success, redirect_target};
 
 // -----------------------------------------------------------------------------
 // Public API — types
@@ -124,9 +94,9 @@ pub struct VerifyPageInfo {
     /// user knows whether they're being asked for an email or SMS
     /// code.
     pub lbl_auth_type: String,
-    /// Resolved absolute URL to POST the verify form back to.
-    /// Either the TW-prepended `action="AdvanceCheck.aspx?..."` from
-    /// the form, or the static fallback when no form action is found.
+    /// Final identity page, used to resolve the action and as its Referer.
+    pub page_url: Url,
+    /// Validated form action including any query string.
     pub form_action: String,
 }
 
@@ -161,11 +131,7 @@ pub enum VerifyOutcome {
 ///
 /// `advance_check_url` is whatever
 /// [`LoginError::AdvanceCheckRequired::url`] carried out of the
-/// upstream login call; pass `None` to use the static TW fallback
-/// (`https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx`).
-/// Both regions land on the same TW newlogin host (see module-level
-/// "Region routing" docs). Mirrors
-/// `BeanfunClient.Verify.cs::getVerifyPageInfo` L23-26.
+/// upstream login call. Without an override, use the regional default.
 ///
 /// # Errors
 ///
@@ -183,14 +149,13 @@ pub async fn get_verify_page_info(
     client: &BeanfunClient,
     advance_check_url: Option<&str>,
 ) -> Result<VerifyPageInfo, LoginError> {
-    let url = match advance_check_url {
-        Some(u) if !u.is_empty() => u.to_owned(),
-        _ => build_default_advance_check_url(client)?,
-    };
-    let resp = client.http().get(&url).send().await?;
+    let url = advance_url(client, advance_check_url)?;
+    let resp = client.http_no_redirect().get(url).send().await?;
+    let resp = follow_verification_redirects(client, resp, false).await?;
     ensure_success(&resp, "AdvanceCheck.aspx (GET)")?;
+    let page = resp.url().clone();
     let body = client.bounded_text(resp).await?;
-    parse_verify_page(client, &body)
+    parse_verify_page(client, &page, &body)
 }
 
 /// Step 2 — fetch the captcha image bytes for `samplecaptcha`.
@@ -200,9 +165,7 @@ pub async fn get_verify_page_info(
 /// expected to base64-encode them for an `<img src="data:...">`.
 ///
 /// Mirrors `BeanfunClient.Verify.cs::getVerifyCaptcha` L35-67 with the
-/// same `< 500 bytes` rejection threshold (L48). Region-agnostic by
-/// design: both TW and HK clients route the GET through the TW
-/// newlogin host (see module-level "Region routing" docs).
+/// same `< 500 bytes` rejection threshold (L48).
 ///
 /// # Errors
 ///
@@ -214,7 +177,8 @@ pub async fn get_verify_captcha(
     samplecaptcha: &str,
 ) -> Result<Vec<u8>, LoginError> {
     let url = build_captcha_url(client, samplecaptcha)?;
-    let resp = client.http().get(url).send().await?;
+    let resp = client.http_no_redirect().get(url).send().await?;
+    let resp = follow_verification_redirects(client, resp, false).await?;
     ensure_success(&resp, "BotDetectCaptcha.ashx")?;
     let bytes = bounded_bytes(client, resp).await?;
     if bytes.len() < CAPTCHA_MIN_SIZE {
@@ -230,10 +194,7 @@ pub async fn get_verify_captcha(
 ///
 /// Mirrors `BeanfunClient.Verify.cs::verify` L69-100 (POST with the
 /// 8-field form) plus `MainWindow.xaml.cs::verifyWorker_DoWork`
-/// L2616-2679 (response classification). Region-agnostic by design:
-/// `page_info.form_action` is already a fully-qualified TW newlogin
-/// URL (set during step 1's HTML parse) regardless of the client's
-/// region.
+/// L2616-2679 (response classification).
 ///
 /// # Errors
 ///
@@ -245,12 +206,21 @@ pub async fn submit_verify(
     captcha_code: &str,
 ) -> Result<VerifyOutcome, LoginError> {
     let form = build_verify_form(page_info, verify_code, captcha_code);
+    let page = verification_url(
+        client,
+        &client.config().endpoints.newlogin_base,
+        page_info.page_url.as_str(),
+    )?;
+    let action = verification_url(client, &page, &page_info.form_action)?;
     let resp = client
-        .http()
-        .post(&page_info.form_action)
+        .http_no_redirect()
+        .post(action.clone())
+        .header(header::ORIGIN, action.origin().ascii_serialization())
+        .header(header::REFERER, page.as_str())
         .form(&form)
         .send()
         .await?;
+    let resp = follow_verification_redirects(client, resp, true).await?;
     ensure_success(&resp, "AdvanceCheck.aspx (POST)")?;
     let body = client.bounded_text(resp).await?;
     Ok(classify_verify_response(&body))
@@ -278,8 +248,65 @@ const CAPTCHA_C_KEY: &str = "c_logincheck_advancecheck_samplecaptcha";
 /// of an image without setting a proper non-2xx status.
 const CAPTCHA_MIN_SIZE: usize = 500;
 
-fn build_default_advance_check_url(client: &BeanfunClient) -> Result<String, LoginError> {
-    Ok(client.newlogin_url(ADVANCE_CHECK_PATH)?.to_string())
+/// The caller may supply an absolute URL, a path relative to the identity
+/// host, or a filename relative to the default challenge page.
+pub(super) fn advance_url(client: &BeanfunClient, target: Option<&str>) -> Result<Url, LoginError> {
+    let default = client.newlogin_url(ADVANCE_CHECK_PATH)?;
+    let Some(target) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    let path = target.split(['?', '#']).next().unwrap_or_default();
+    let base = if target.starts_with('?')
+        || path
+            .trim_start_matches("./")
+            .eq_ignore_ascii_case("AdvanceCheck.aspx")
+    {
+        &default
+    } else {
+        &client.config().endpoints.newlogin_base
+    };
+    verification_url(client, base, target)
+}
+
+fn verification_url(client: &BeanfunClient, base: &Url, target: &str) -> Result<Url, LoginError> {
+    let url = base
+        .join(target)
+        .map_err(|_| LoginError::InvalidUrl("invalid verification URL".into()))?;
+    if !same_origin(&url, &client.config().endpoints.newlogin_base) {
+        return Err(LoginError::InvalidUrl(
+            "unexpected verification origin".into(),
+        ));
+    }
+    Ok(url)
+}
+
+async fn follow_verification_redirects(
+    client: &BeanfunClient,
+    mut resp: Response,
+    mut posted: bool,
+) -> Result<Response, LoginError> {
+    for _ in 0..5 {
+        if !resp.status().is_redirection() {
+            return Ok(resp);
+        }
+        let next = redirect_target(&resp)?;
+        if !same_origin(&next, &client.config().endpoints.newlogin_base) {
+            return Err(LoginError::InvalidUrl(
+                "unexpected verification redirect".into(),
+            ));
+        }
+        // Never replay a submitted verification code automatically.
+        if posted && matches!(resp.status().as_u16(), 307 | 308) {
+            return Err(LoginError::InvalidUrl(
+                "unexpected verification redirect status".into(),
+            ));
+        }
+        resp = client.http_no_redirect().get(next).send().await?;
+        posted = false;
+    }
+    Err(LoginError::InvalidUrl(
+        "too many verification redirects".into(),
+    ))
 }
 
 fn build_captcha_url(client: &BeanfunClient, samplecaptcha: &str) -> Result<url::Url, LoginError> {
@@ -401,15 +428,18 @@ fn lbl_auth_type_regex() -> &'static Regex {
     })
 }
 
-/// Form action URL fragment. WPF L797:
-/// `action="(AdvanceCheck\.aspx[^"]+)"`. Note WPF L800 then does
-/// `.Replace("&amp;", "&")` and prepends the TW host explicitly, so
-/// we mirror both transformations here.
-fn form_action_regex() -> &'static Regex {
+/// Resolve the form against the actual page, including its query when the
+/// action is empty or omitted. Decode HTML entities only on the HTML boundary.
+fn form_action(html: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"action="(AdvanceCheck\.aspx[^"]+)""#).expect("form action regex must compile")
-    })
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?is)<form\b[^>]*?\saction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+            .expect("form action regex must compile")
+    });
+    re.captures(html)
+        .and_then(|caps| (1..=3).find_map(|i| caps.get(i)))
+        .map(|m| html_escape::decode_html_entities(m.as_str()).into_owned())
+        .unwrap_or_default()
 }
 
 /// Parse `html` into a [`VerifyPageInfo`].
@@ -432,7 +462,11 @@ fn form_action_regex() -> &'static Regex {
 /// the rest of the flow (caller will not POST the form), so an
 /// alert with otherwise-malformed HTML still surfaces as
 /// [`LoginError::ServerMessage`] via this branch.
-fn parse_verify_page(client: &BeanfunClient, html: &str) -> Result<VerifyPageInfo, LoginError> {
+fn parse_verify_page(
+    client: &BeanfunClient,
+    page: &Url,
+    html: &str,
+) -> Result<VerifyPageInfo, LoginError> {
     let viewstate_form = extract_viewstate(html).map_err(|_| LoginError::VerifyMissingViewState)?;
     let event_validation = viewstate_form
         .event_validation
@@ -446,17 +480,10 @@ fn parse_verify_page(client: &BeanfunClient, html: &str) -> Result<VerifyPageInf
         return Err(LoginError::ServerMessage(msg));
     }
 
-    let form_action = match capture_first(form_action_regex(), html) {
-        Some(action) => {
-            let decoded = action.replace("&amp;", "&");
-            client
-                .newlogin_url(&format!("LoginCheck/{decoded}"))?
-                .to_string()
-        }
-        None => build_default_advance_check_url(client)?,
-    };
+    let form_action = verification_url(client, page, &form_action(html))?.to_string();
 
     Ok(VerifyPageInfo {
+        page_url: page.clone(),
         viewstate: viewstate_form.viewstate,
         viewstate_generator: viewstate_form.viewstate_generator,
         event_validation,
@@ -529,7 +556,7 @@ mod tests {
         let url = build_captcha_url(&tw_client(), "VCID_test_value").unwrap();
         let s = url.as_str();
         assert!(
-            s.starts_with("https://tw.newlogin.beanfun.com/LoginCheck/BotDetectCaptcha.ashx?"),
+            s.starts_with("https://auth.games.gamania.com/LoginCheck/BotDetectCaptcha.ashx?"),
             "got: {s}"
         );
         assert!(s.contains("get=image"), "got: {s}");
@@ -545,34 +572,71 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn default_advance_check_url_targets_tw_newlogin_host() {
-        let url = build_default_advance_check_url(&tw_client()).unwrap();
+    fn tw_verification_is_pinned_to_the_exact_identity_origin() {
+        let client = tw_client();
+        let expected =
+            "https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?sid=a%2Bb&next=%2F";
+        for target in [
+            expected,
+            "/LoginCheck/AdvanceCheck.aspx?sid=a%2Bb&next=%2F",
+            "LoginCheck/AdvanceCheck.aspx?sid=a%2Bb&next=%2F",
+            "./AdvanceCheck.aspx?sid=a%2Bb&next=%2F",
+            "?sid=a%2Bb&next=%2F",
+        ] {
+            assert_eq!(
+                advance_url(&client, Some(target)).unwrap().as_str(),
+                expected
+            );
+        }
+        for target in [
+            "http://auth.games.gamania.com/verify",
+            "https://auth.games.gamania.com:4040/verify",
+            "https://user:pass@auth.games.gamania.com/verify",
+            "//auth.games.gamania.com.example.org/verify",
+            "//login.games.gamania.com/verify",
+            "https://tw.newlogin.beanfun.com/verify",
+            "javascript:alert(1)",
+        ] {
+            assert!(advance_url(&client, Some(target)).is_err());
+        }
+    }
+
+    #[test]
+    fn form_keeps_the_page_query_without_action_and_accepts_official_absolute_action() {
+        let client = tw_client();
+        let page = advance_url(&client, Some("?sid=a%2Bb&n=1&n=2")).unwrap();
+        for action in [
+            "",
+            "https://auth.games.gamania.com/step.aspx?sid=a%2Bb&amp;n=2",
+        ] {
+            let html = full_page().replace("AdvanceCheck.aspx?ReturnUrl=foo&amp;sid=BAR", action);
+            let info = parse_verify_page(&client, &page, &html).unwrap();
+            assert_eq!(
+                info.form_action,
+                if action.is_empty() {
+                    page.as_str()
+                } else {
+                    "https://auth.games.gamania.com/step.aspx?sid=a%2Bb&n=2"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn default_advance_check_url_targets_tw_identity_host() {
+        let url = advance_url(&tw_client(), None).unwrap().to_string();
         assert_eq!(
             url,
-            "https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx"
+            "https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx"
         );
     }
 
     // -------------------------------------------------------------------------
-    // Region invariance: HK clients ALSO route to the TW newlogin host
-    // -------------------------------------------------------------------------
-
-    /// Both URL helpers resolve to `tw.newlogin.beanfun.com` even when
-    /// the calling client is configured for HK. This locks in the
-    /// guarantee that powers our 1:1 alignment with WPF's
-    /// region-agnostic verify endpoints (`Verify.cs` L23-25 / L43-45 /
-    /// L90-92), and depends on the existing
-    /// [`super::Endpoints::hk()`] invariant that
-    /// `newlogin_base = TW`.
-    ///
-    /// If a future change moves HK's `newlogin_base` to a per-region
-    /// host, this test will fire first — exactly the place to reason
-    /// about whether verify needs an explicit override.
     #[test]
-    fn url_helpers_target_tw_newlogin_host_even_for_hk_client() {
+    fn hk_keeps_legacy_verification_origin() {
         let hk = hk_client();
 
-        let default_url = build_default_advance_check_url(&hk).unwrap();
+        let default_url = advance_url(&hk, None).unwrap().to_string();
         assert_eq!(
             default_url, "https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx",
             "HK client must still route AdvanceCheck.aspx GET to TW newlogin host"
@@ -593,12 +657,13 @@ mod tests {
 
     fn page_info_with_generator() -> VerifyPageInfo {
         VerifyPageInfo {
+            page_url: advance_url(&tw_client(), None).unwrap(),
             viewstate: "VS_TOK".into(),
             viewstate_generator: Some("GEN_TOK".into()),
             event_validation: "EV_TOK".into(),
             samplecaptcha: "VCID_TOK".into(),
             lbl_auth_type: "Email".into(),
-            form_action: "https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx".into(),
+            form_action: "https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx".into(),
         }
     }
 
@@ -671,18 +736,20 @@ mod tests {
 
     #[test]
     fn parse_verify_page_happy_extracts_every_field() {
-        let info = parse_verify_page(&tw_client(), &full_page()).unwrap();
+        let info = parse_verify_page(
+            &tw_client(),
+            &advance_url(&tw_client(), None).unwrap(),
+            &full_page(),
+        )
+        .unwrap();
         assert_eq!(info.viewstate, "VS_FULL");
         assert_eq!(info.viewstate_generator.as_deref(), Some("GEN_FULL"));
         assert_eq!(info.event_validation, "EV_FULL");
         assert_eq!(info.samplecaptcha, "VCID_FULL");
         assert_eq!(info.lbl_auth_type, "Email");
-        // Form action must have `&amp;` decoded back to `&` and be
-        // prepended with the TW newlogin host (mirrors WPF
-        // L800-802).
         assert_eq!(
             info.form_action,
-            "https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx?ReturnUrl=foo&sid=BAR"
+            "https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?ReturnUrl=foo&sid=BAR"
         );
     }
 
@@ -694,7 +761,12 @@ mod tests {
         // ParserError::MissingViewState which we map to
         // VerifyMissingViewState.
         assert!(matches!(
-            parse_verify_page(&tw_client(), &html).unwrap_err(),
+            parse_verify_page(
+                &tw_client(),
+                &advance_url(&tw_client(), None).unwrap(),
+                &html
+            )
+            .unwrap_err(),
             LoginError::VerifyMissingViewState
         ));
     }
@@ -703,7 +775,12 @@ mod tests {
     fn parse_verify_page_missing_event_validation_is_typed_error() {
         let html = full_page().replace(r#"value="EV_FULL""#, r#"value="""#);
         assert!(matches!(
-            parse_verify_page(&tw_client(), &html).unwrap_err(),
+            parse_verify_page(
+                &tw_client(),
+                &advance_url(&tw_client(), None).unwrap(),
+                &html
+            )
+            .unwrap_err(),
             LoginError::VerifyMissingEventValidation
         ));
     }
@@ -712,7 +789,12 @@ mod tests {
     fn parse_verify_page_missing_samplecaptcha_is_typed_error() {
         let html = full_page().replace(r#"value="VCID_FULL""#, r#"value="""#);
         assert!(matches!(
-            parse_verify_page(&tw_client(), &html).unwrap_err(),
+            parse_verify_page(
+                &tw_client(),
+                &advance_url(&tw_client(), None).unwrap(),
+                &html
+            )
+            .unwrap_err(),
             LoginError::VerifyMissingSampleCaptcha
         ));
     }
@@ -724,7 +806,12 @@ mod tests {
             r#"<span id="something_else">Email</span>"#,
         );
         assert!(matches!(
-            parse_verify_page(&tw_client(), &html).unwrap_err(),
+            parse_verify_page(
+                &tw_client(),
+                &advance_url(&tw_client(), None).unwrap(),
+                &html
+            )
+            .unwrap_err(),
             LoginError::VerifyMissingLblAuthType
         ));
     }
@@ -732,7 +819,13 @@ mod tests {
     #[test]
     fn parse_verify_page_alert_short_circuits_with_server_message() {
         let html = full_page().replace("</form>", "</form><script>alert('帳號已被鎖定');</script>");
-        match parse_verify_page(&tw_client(), &html).unwrap_err() {
+        match parse_verify_page(
+            &tw_client(),
+            &advance_url(&tw_client(), None).unwrap(),
+            &html,
+        )
+        .unwrap_err()
+        {
             LoginError::ServerMessage(msg) => assert_eq!(msg, "帳號已被鎖定"),
             other => panic!("expected ServerMessage, got {other:?}"),
         }
@@ -742,12 +835,17 @@ mod tests {
     fn parse_verify_page_no_form_action_falls_back_to_default_url() {
         let html = full_page().replace(
             r#"action="AdvanceCheck.aspx?ReturnUrl=foo&amp;sid=BAR""#,
-            r#"action="SomethingElse.aspx""#,
+            "",
         );
-        let info = parse_verify_page(&tw_client(), &html).unwrap();
+        let info = parse_verify_page(
+            &tw_client(),
+            &advance_url(&tw_client(), None).unwrap(),
+            &html,
+        )
+        .unwrap();
         assert_eq!(
             info.form_action,
-            "https://tw.newlogin.beanfun.com/LoginCheck/AdvanceCheck.aspx"
+            "https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx"
         );
     }
 

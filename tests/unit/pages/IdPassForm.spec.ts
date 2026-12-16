@@ -547,7 +547,7 @@ describe('IdPassForm', () => {
       err({
         code: 'auth.advance_check_required',
         message: 'verify required',
-        details: { url: 'https://tw.beanfun.com/AdvanceCheck.aspx?xyz' },
+        details: { url: 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?xyz' },
       }),
     )
 
@@ -903,7 +903,7 @@ describe('IdPassForm — P12.4 followup-A/B (Register / Forgot / GameStart)', ()
 
     expect(openInAppBrowserSpy).toHaveBeenCalledTimes(1)
     expect(openInAppBrowserSpy).toHaveBeenCalledWith(
-      'https://tw.beanfun.com/member/forgot_pwd.aspx',
+      'https://tw.games.gamania.com/member/forgot_pwd.aspx',
     )
     expect(runGameSpy).not.toHaveBeenCalled()
   })
@@ -929,7 +929,7 @@ describe('IdPassForm — P12.4 followup-A/B (Register / Forgot / GameStart)', ()
 
     expect(openInAppBrowserSpy).toHaveBeenCalledTimes(1)
     expect(openInAppBrowserSpy).toHaveBeenCalledWith(
-      'https://tw.beanfun.com/TW/signup/Join_beanfun_signup.aspx?service=999999_T0',
+      'https://tw.games.gamania.com/TW/signup/Join_beanfun_signup.aspx?service=999999_T0',
     )
   })
 

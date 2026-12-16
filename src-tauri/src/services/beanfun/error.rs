@@ -19,6 +19,14 @@ use thiserror::Error;
 use crate::core::parser::ParserError;
 use crate::services::beanfun::login::totp_challenge::TotpChallenge;
 
+// Request URLs can contain session keys or verification parameters. Strip
+// them before an HTTP error can reach either tracing or a command error.
+impl From<reqwest::Error> for LoginError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
+}
+
 /// Everything that can go wrong during a Beanfun login or session call.
 #[derive(Debug, Error)]
 pub enum LoginError {
@@ -176,9 +184,8 @@ pub enum LoginError {
     /// WPF stashes the token on `this.LoginToken` and concatenates the
     /// url + param into `this.errmsg` for display only (L277-281 and
     /// L383-385). We preserve all three pieces in this variant so
-    /// callers can drive the polling loop via `login_token` and log /
-    /// show the url + param for diagnostics.
-    #[error("device registration required; poll bfAPPAutoLogin.ashx with LT={login_token}")]
+    /// callers can drive the polling loop without exposing credentials in errors.
+    #[error("device registration required")]
     DeviceRegistrationRequired {
         login_token: String,
         poll_url: String,
@@ -387,7 +394,7 @@ pub enum LoginError {
     /// failure. Timeout failures surface here too (reqwest encodes timeout
     /// as a transport error).
     #[error("HTTP transport error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
 
     /// Response body exceeded [`super::ClientConfig::max_body_size`]. The
     /// actual size reflects what we had buffered when we decided to abort.
