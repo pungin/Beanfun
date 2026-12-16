@@ -414,8 +414,8 @@ pub async fn get_service_contract(
 /// 1. If `session.region == HK`: return `Ok("")` immediately without
 ///    firing a request — the HK portal does not expose this endpoint
 ///    and WPF short-circuits the same way.
-/// 2. Otherwise: `GET https://tw.beanfun.com/beanfun_block/loader.ashx?service_code=999999&service_region=T0`
-///    with `Referer: https://tw.beanfun.com/`.
+/// 2. Otherwise: `GET https://tw.games.gamania.com/beanfun_block/loader.ashx?service_code=999999&service_region=T0`
+///    with `Referer: https://tw.games.gamania.com/`.
 /// 3. Regex-match
 ///    `BeanFunBlock.LoggedInUserData.Email = "(.*)";BeanFunBlock.LoggedInUserData.MessageCount`
 ///    on the body and return the captured group.
@@ -423,7 +423,7 @@ pub async fn get_service_contract(
 ///
 /// # Why no HK endpoint?
 ///
-/// WPF's `getEmail` hard-codes `tw.beanfun.com` and explicitly short-
+/// WPF's `getEmail` hard-codes `tw.games.gamania.com` and explicitly short-
 /// circuits on HK — there is no HK equivalent of the TW loader page
 /// that exposes the e-mail in the JavaScript payload. The empty-
 /// string return is the WPF contract for HK callers; the UI layer
@@ -1717,7 +1717,7 @@ mod tests {
         let url = mgmt_url(&client, "accounts_management/02.aspx").unwrap();
         assert_eq!(
             url.as_str(),
-            "https://tw.beanfun.com/TW/accounts_management/02.aspx"
+            "https://tw.games.gamania.com/TW/accounts_management/02.aspx"
         );
     }
 
@@ -1735,7 +1735,7 @@ mod tests {
     fn mgmt_url_supports_top_level_auth_aspx_under_region_segment() {
         let client = tw_client_for_unit_tests();
         let url = mgmt_url(&client, "auth.aspx").unwrap();
-        assert_eq!(url.as_str(), "https://tw.beanfun.com/TW/auth.aspx");
+        assert_eq!(url.as_str(), "https://tw.games.gamania.com/TW/auth.aspx");
     }
 
     // -------------------------------------------------------------------------
@@ -1748,7 +1748,7 @@ mod tests {
         let url = change_password_url(&client, "accounts_management/03.aspx").unwrap();
         assert_eq!(
             url.as_str(),
-            "https://tw.beanfun.com/TW/accounts_management/03.aspx",
+            "https://tw.games.gamania.com/TW/accounts_management/03.aspx",
             "TW must stay on HTTPS"
         );
     }
@@ -2001,7 +2001,7 @@ mod tests {
     #[test]
     fn extract_verify_code_from_url_present_strips_prefix() {
         let url = Url::parse(
-            "https://tw.beanfun.com/TW/accounts_management/03.aspx?verify_code=ABC123XYZ",
+            "https://tw.games.gamania.com/TW/accounts_management/03.aspx?verify_code=ABC123XYZ",
         )
         .unwrap();
         assert_eq!(
@@ -2012,7 +2012,8 @@ mod tests {
 
     #[test]
     fn extract_verify_code_from_url_absent_returns_none() {
-        let url = Url::parse("https://tw.beanfun.com/TW/accounts_management/03.aspx").unwrap();
+        let url =
+            Url::parse("https://tw.games.gamania.com/TW/accounts_management/03.aspx").unwrap();
         assert_eq!(extract_verify_code_from_url(&url), None);
     }
 
@@ -2021,7 +2022,8 @@ mod tests {
     /// the next `&` so we don't capture the trailing junk.
     #[test]
     fn extract_verify_code_from_url_with_extra_query_terminates_at_ampersand() {
-        let url = Url::parse("https://tw.beanfun.com/?verify_code=ABC123&trailing=junk").unwrap();
+        let url =
+            Url::parse("https://tw.games.gamania.com/?verify_code=ABC123&trailing=junk").unwrap();
         assert_eq!(
             extract_verify_code_from_url(&url).as_deref(),
             Some("ABC123")

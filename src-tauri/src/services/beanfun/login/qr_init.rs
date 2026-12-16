@@ -7,14 +7,14 @@
 //! plus the inner `getQRCodeStrEncryptData` (L455-476) and the
 //! `NormalizeBeanfunAppDeeplink` helper (L478-504). The WPF flow is:
 //!
-//! 1. `GET https://login.beanfun.com/Login/Index?pSKey={skey}` — scrape
+//! 1. `GET https://login.games.gamania.com/Login/Index?pSKey={skey}` — scrape
 //!    the `__RequestVerificationToken` hidden input out of the HTML
 //!    (regex `__RequestVerificationToken[^>]+value="([^"]+)"`,
 //!    L416-418).
-//! 2. `GET https://login.beanfun.com/Login/InitLogin?pSKey={skey}` with
+//! 2. `GET https://login.games.gamania.com/Login/InitLogin?pSKey={skey}` with
 //!    `Accept: application/json, text/plain, */*`,
 //!    `X-Requested-With: XMLHttpRequest`, and
-//!    `Origin: https://login.beanfun.com` headers (L455-466). Parse the
+//!    `Origin: https://login.games.gamania.com` headers (L455-466). Parse the
 //!    JSON body and require `Result == 0`; the payload's
 //!    `ResultData.QRImage` is a base64-encoded PNG and
 //!    `ResultData.DeepLink` is the mobile-app deeplink string.
@@ -35,7 +35,7 @@
 //!
 //! WPF UI explicitly disables the QR button when `App.LoginRegion ==
 //! "HK"` (`MainWindow.xaml.cs::loginMethodInit` L1099-1114), and the
-//! `BeanfunClient` QR code path hardcodes `https://login.beanfun.com`
+//! `BeanfunClient` QR code path hardcodes `https://login.games.gamania.com`
 //! regardless of region. We refuse the call early with
 //! [`LoginError::QrUnsupportedRegion`] when the client targets HK so
 //! callers get a typed error instead of a confusing transport / cookie
@@ -140,7 +140,7 @@ pub async fn init_qr_login(
     // and still proceeds to `Login/InitLogin`.
     let index_url = client.login_url_with_skey("Login/Index", session_key)?;
     let resp = client
-        .http()
+        .http_no_redirect()
         .get(index_url.clone())
         .header(header::ACCEPT, "text/html")
         .send()
@@ -158,7 +158,7 @@ pub async fn init_qr_login(
 
     // Step 2 — JSON GET. WPF's `Origin` header is the bare scheme +
     // host of the login base; `Url::origin().ascii_serialization()`
-    // yields exactly that ("https://login.beanfun.com" — no trailing
+    // yields exactly that ("https://login.games.gamania.com" — no trailing
     // slash, no path, default port omitted) which keeps prod and
     // mock URLs both correct.
     let init_url = client.login_url_with_skey("Login/InitLogin", session_key)?;
@@ -170,7 +170,7 @@ pub async fn init_qr_login(
         .ascii_serialization();
 
     let resp = client
-        .http()
+        .http_no_redirect()
         .get(init_url)
         .header(header::ACCEPT, "application/json, text/plain, */*")
         .header(header::REFERER, index_url.as_str())

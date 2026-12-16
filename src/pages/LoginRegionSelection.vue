@@ -6,7 +6,7 @@
  *
  * Mirrors `Beanfun/Windows/LoginRegionSelection.xaml(.cs)`:
  *
- * 1. Two clickable region tiles: TW (`tw.beanfun.com`) and HK
+ * 1. Two clickable region tiles: TW (`tw.games.gamania.com`) and HK
  *    (`hk.beanfun.com`).
  * 2. On click, persists the choice to Config.xml under the legacy
  *    `loginRegion` key (so old WPF installs reading the same file see
@@ -34,6 +34,7 @@
 import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
+import { TW_PORTAL_HOST } from '../constants/login'
 import { useConfigStore } from '../stores/config'
 import type { LoginRegion } from '../types/bindings'
 
@@ -62,7 +63,7 @@ const TILES: readonly RegionTile[] = [
   {
     region: 'TW',
     labelKey: 'Taiwan',
-    hostHint: 'tw.beanfun.com',
+    hostHint: TW_PORTAL_HOST,
     hintKey: 'loginRegion.defaultBadge',
     hintIcon: 'check_circle',
   },

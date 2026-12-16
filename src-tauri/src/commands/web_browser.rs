@@ -145,7 +145,7 @@ use url::Url;
 
 use crate::commands::{error::CommandError, session::require_auth, state::AppState};
 use crate::services::beanfun::{
-    client::{BeanfunClient, LoginRegion},
+    client::{BeanfunClient, Endpoints, LoginRegion, TW_ORIGINS},
     session::Session,
 };
 
@@ -238,7 +238,12 @@ fn parse_and_validate(url: &str) -> Result<Url, CommandError> {
         ));
     };
 
-    if !is_allowed_host(host) {
+    // Keep the existing Beanfun sites, but only accept the three exact
+    // HTTPS origins used by TW sign-in. No general Gamania wildcard.
+    let tw_origin = parsed.username().is_empty()
+        && parsed.password().is_none()
+        && TW_ORIGINS.contains(&parsed.origin().ascii_serialization().as_str());
+    if !tw_origin && !is_allowed_host(host) {
         return Err(CommandError::new(
             INVALID_URL_CODE,
             format!("In-app browser host not in allowlist: {host}"),
@@ -646,7 +651,7 @@ pub async fn open_in_app_browser<R: tauri::Runtime>(
 /// `String`. Mirrors WPF `BF_btnMember_Click` byte-for-byte:
 ///
 /// ```text
-/// TW: https://tw.beanfun.com/TW/auth.aspx?channel=member
+/// TW: https://tw.games.gamania.com/TW/auth.aspx?channel=member
 ///       &page_and_query=index_new.aspx
 ///       &web_token={WebToken}
 /// HK: https://bfweb.hk.beanfun.com/HK/auth.aspx?channel=member
@@ -671,16 +676,26 @@ pub async fn open_in_app_browser<R: tauri::Runtime>(
 /// invariants WPF parity depends on (channel, page_and_query,
 /// web_token presence + position).
 fn build_member_center_url(session: &Session) -> String {
-    match session.region {
-        LoginRegion::TW => format!(
-            "https://tw.beanfun.com/TW/auth.aspx?channel=member&page_and_query=index_new.aspx&web_token={}",
-            session.web_token
-        ),
-        LoginRegion::HK => format!(
-            "https://bfweb.hk.beanfun.com/HK/auth.aspx?channel=member&page_and_query=default.aspx%3Fservice_code%3D999999%26service_region%3DT0&web_token={}",
-            session.web_token
-        ),
-    }
+    let page = match session.region {
+        LoginRegion::TW => "index_new.aspx",
+        LoginRegion::HK => DEFAULT_ACCOUNT_PAGE,
+    };
+    portal_auth_url(session, "member", page)
+}
+
+const DEFAULT_ACCOUNT_PAGE: &str = "default.aspx?service_code=999999&service_region=T0";
+
+fn portal_auth_url(session: &Session, channel: &str, page: &str) -> String {
+    let (mut url, path) = match session.region {
+        LoginRegion::TW => (Endpoints::tw().portal_base, "/TW/auth.aspx"),
+        LoginRegion::HK => (Endpoints::hk().portal_base, "/HK/auth.aspx"),
+    };
+    url.set_path(path);
+    url.query_pairs_mut()
+        .append_pair("channel", channel)
+        .append_pair("page_and_query", page)
+        .append_pair("web_token", &session.web_token);
+    url.into()
 }
 
 /// Open the Beanfun **Member Center** in a dedicated in-app webview
@@ -741,7 +756,7 @@ pub async fn open_member_center_browser<R: tauri::Runtime>(
 /// Mirrors WPF `Pages/AccountList.xaml.cs::bfb_Gash_Click`:
 ///
 /// ```text
-/// TW: https://tw.beanfun.com/TW/auth.aspx?channel=gash
+/// TW: https://tw.games.gamania.com/TW/auth.aspx?channel=gash
 ///       &page_and_query=default.aspx%3Fservice_code%3D999999%26service_region%3DT0
 ///       &web_token={WebToken}
 /// HK: https://bfweb.hk.beanfun.com/HK/auth.aspx?channel=gash
@@ -751,17 +766,10 @@ pub async fn open_member_center_browser<R: tauri::Runtime>(
 ///
 /// Both regions share the same `page_and_query` (unlike Member Center
 /// where TW uses `index_new.aspx`). The only difference is the base
-/// host (`tw.beanfun.com` vs `bfweb.hk.beanfun.com`).
+/// host (`tw.games.gamania.com` vs `bfweb.hk.beanfun.com`).
 /// Follow the `auth.aspx` redirect chain using the reqwest client
 fn build_gash_recharge_url(session: &Session) -> String {
-    let base = match session.region {
-        LoginRegion::TW => "https://tw.beanfun.com/TW/",
-        LoginRegion::HK => "https://bfweb.hk.beanfun.com/HK/",
-    };
-    format!(
-        "{base}auth.aspx?channel=gash&page_and_query=default.aspx%3Fservice_code%3D999999%26service_region%3DT0&web_token={}",
-        session.web_token
-    )
+    portal_auth_url(session, "gash", DEFAULT_ACCOUNT_PAGE)
 }
 
 /// Open the Beanfun **Gash recharge** page in a dedicated in-app
@@ -958,16 +966,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tw_webviews_accept_only_exact_sign_in_origins() {
+        for origin in TW_ORIGINS {
+            assert!(parse_and_validate(origin).is_ok());
+        }
+        for url in [
+            "https://evil.games.gamania.com/",
+            "https://tw.games.gamania.com.evil.example/",
+            "http://auth.games.gamania.com/",
+            "https://login.games.gamania.com:8443/",
+            "https://user@tw.games.gamania.com/",
+        ] {
+            assert!(parse_and_validate(url).is_err());
+        }
+    }
+
+    #[test]
     fn parse_and_validate_accepts_tw_signup_url() {
         assert!(parse_and_validate(
-            "https://tw.beanfun.com/TW/signup/Join_beanfun_signup.aspx?service=999999_T0"
+            "https://tw.games.gamania.com/TW/signup/Join_beanfun_signup.aspx?service=999999_T0"
         )
         .is_ok());
     }
 
     #[test]
     fn parse_and_validate_accepts_tw_forgot_pwd_url() {
-        assert!(parse_and_validate("https://tw.beanfun.com/member/forgot_pwd.aspx").is_ok());
+        assert!(parse_and_validate("https://tw.games.gamania.com/member/forgot_pwd.aspx").is_ok());
     }
 
     #[test]
@@ -1100,7 +1124,7 @@ mod tests {
         let url = build_member_center_url(&session);
         assert_eq!(
             url,
-            "https://tw.beanfun.com/TW/auth.aspx?channel=member&page_and_query=index_new.aspx&web_token=WTOKEN_TW_HAPPY"
+            "https://tw.games.gamania.com/TW/auth.aspx?channel=member&page_and_query=index_new.aspx&web_token=WTOKEN_TW_HAPPY"
         );
     }
 
@@ -1167,7 +1191,7 @@ mod tests {
         let url = build_gash_recharge_url(&session);
         assert_eq!(
             url,
-            "https://tw.beanfun.com/TW/auth.aspx?channel=gash&page_and_query=default.aspx%3Fservice_code%3D999999%26service_region%3DT0&web_token=WTOKEN_TW_GASH"
+            "https://tw.games.gamania.com/TW/auth.aspx?channel=gash&page_and_query=default.aspx%3Fservice_code%3D999999%26service_region%3DT0&web_token=WTOKEN_TW_GASH"
         );
     }
 
@@ -1249,9 +1273,9 @@ mod tests {
         // - `src/windows/MapleTools.vue` (PLAYER_REPORT_URL, VIDEO_REPORT_URL)
         // - `src/windows/KartTools.vue` (KART_TOOLS_ACTIONS)
         for url in [
-            "https://tw.beanfun.com/TW/signup/Join_beanfun_signup.aspx",
+            "https://tw.games.gamania.com/TW/signup/Join_beanfun_signup.aspx",
             "https://bfweb.hk.beanfun.com/beanfun_web_ap/signup/preregistration.aspx",
-            "https://tw.beanfun.com/member/forgot_pwd.aspx",
+            "https://tw.games.gamania.com/member/forgot_pwd.aspx",
             "https://hk.beanfun.com/member/forgot_pwd.aspx",
             "https://event.beanfun.com/customerservice/PluginReporting/PlayerReport.aspx",
             "https://beanfun-event.beanfun.com/EventAD_Mobile/EventAD?eventAdId=3453",

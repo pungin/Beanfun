@@ -58,15 +58,8 @@
 //! means the login is finished" — callers can treat
 //! `Ok(Some(session))` as "you are logged in", nothing more to do.
 //!
-//! # URL choice — `tw.newlogin.beanfun.com` for both regions
-//!
-//! WPF hardcodes `https://tw.newlogin.beanfun.com/login/bfAPPAutoLogin.ashx`
-//! regardless of `App.LoginRegion` (L675-676). Our
-//! [`Endpoints::newlogin_base`](super::super::client::Endpoints)
-//! for HK is deliberately set to the same TW host for exactly this
-//! call. Routing the URL through `newlogin_base` (instead of a
-//! module-local hardcode) keeps the wiremock-injectable test path
-//! intact.
+//! Device registration follows the regional newlogin base. HK retains
+//! the legacy callback used by both its regular and TOTP flows.
 //!
 //! # `IntResult=="2"` + `AKeyParseFailed` (WPF L688-693)
 //!
@@ -285,9 +278,8 @@ async fn finalise_registered_device_login(
         client.config().endpoints.newlogin_base,
         str_reslut
     );
-    let ack_url = url::Url::parse(&ack_url_str).map_err(|e| {
-        LoginError::InvalidUrl(format!("bfAPPAutoLogin ack URL `{ack_url_str}`: {e}"))
-    })?;
+    let ack_url = url::Url::parse(&ack_url_str)
+        .map_err(|e| LoginError::InvalidUrl(format!("invalid bfAPPAutoLogin ack URL: {e}")))?;
 
     let resp = client.http().get(ack_url).send().await?;
     ensure_success(&resp, "bfAPPAutoLogin ack GET")?;

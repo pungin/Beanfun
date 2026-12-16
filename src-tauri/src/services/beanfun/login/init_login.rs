@@ -1,6 +1,6 @@
 //! TW Regular reCAPTCHA-detection step — `GET Login/InitLogin`.
 //!
-//! As of 2026-06-25 the `login.beanfun.com/Login/Index` SPA gates the
+//! As of 2026-06-25 the `login.games.gamania.com/Login/Index` SPA gates the
 //! account/password sub-form behind a **Google reCAPTCHA Enterprise v2
 //! checkbox** whenever the server decides the client looks suspicious
 //! (IP reputation / connection fingerprint). The SPA learns this from
@@ -100,7 +100,7 @@ pub async fn check_recaptcha_required(
         .ascii_serialization();
 
     let resp = match client
-        .http()
+        .http_no_redirect()
         .get(init_url)
         .header(header::ACCEPT, "application/json, text/plain, */*")
         .header(header::REFERER, index_url)
@@ -113,7 +113,7 @@ pub async fn check_recaptcha_required(
         Err(error) => {
             tracing::warn!(
                 step = "InitLogin.Recaptcha",
-                error = %error,
+                error = %error.without_url(),
                 "InitLogin request failed; assuming reCAPTCHA not required",
             );
             return Ok(false);

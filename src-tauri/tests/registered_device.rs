@@ -107,7 +107,7 @@ async fn mount_return_aspx_with_token(server: &MockServer, token: &str) {
         .and(path("/beanfun_block/bflogin/return.aspx"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str())
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str())
                 .append_header(
                     "Set-Cookie",
                     format!("bfWebToken={token}; Path=/; HttpOnly").as_str(),
@@ -118,12 +118,12 @@ async fn mount_return_aspx_with_token(server: &MockServer, token: &str) {
     mount_after_landing(server).await;
 }
 
-/// `GET /after` → `200 OK` landing page. `login_completed` follows
+/// `GET /index.aspx` → `200 OK` landing page. `login_completed` follows
 /// redirects (WPF L863 parity), so the 302 above needs a reachable
 /// target or the chain surfaces 404 as `LoginError::Unknown`.
 async fn mount_after_landing(server: &MockServer) {
     Mock::given(method("GET"))
-        .and(path("/after"))
+        .and(path("/index.aspx"))
         .respond_with(ResponseTemplate::new(200).set_body_string(""))
         .mount(server)
         .await;

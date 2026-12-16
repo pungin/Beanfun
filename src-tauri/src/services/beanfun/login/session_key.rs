@@ -6,7 +6,7 @@
 //!
 //! | Region | Where the key lives                                                   |
 //! |--------|-----------------------------------------------------------------------|
-//! | TW     | Final redirected URL query parameter, matched by `[sp][Ss]?[Kk]ey=(…)` |
+//! | TW     | Check-in redirect query, before the final JavaScript handoff           |
 //! | HK     | `<span id="ctl00_ContentPlaceHolder1_lblOtp1">…</span>` in the body    |
 //!
 //! WPF reference: `Beanfun/Tools/BeanfunClient.Login.cs::GetSessionkey`
@@ -16,7 +16,11 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::truncate_chars;
+use reqwest::header;
+use url::Url;
+
+use super::redirect_target;
+use crate::services::beanfun::client::same_origin;
 use crate::services::beanfun::{BeanfunClient, LoginError, LoginRegion};
 
 /// Region-aware session-key retrieval. Delegates to the TW or HK helper
@@ -28,38 +32,49 @@ pub async fn get_session_key(client: &BeanfunClient) -> Result<String, LoginErro
     }
 }
 
-/// TW: follow the default.aspx redirect and scrape `pSKey` from the final
-/// URL. Uses the default (redirect-following) HTTP client.
+/// Check-in may finish with JavaScript on the identity host. Visit the
+/// intermediate pages for their cookies, but let the caller load Login/Index
+/// exactly once, with the key recovered from the redirect chain.
 async fn get_session_key_tw(client: &BeanfunClient) -> Result<String, LoginError> {
-    let url = portal_default_url(client)?;
-    let resp = client.http().get(url).send().await?;
-
-    // We only need the final URL, but the body must be drained so the
-    // underlying connection is released back to the pool cleanly. The
-    // bounded read also defends against a hostile server streaming a huge
-    // body into the redirected response.
-    let final_url = resp.url().clone();
-    let _ = client.bounded_text(resp).await?;
-
-    session_key_from_url(final_url.as_str()).ok_or_else(|| {
-        // Diagnostic: when the portal-default redirect chain ends on a
-        // URL whose query doesn't carry `[sp][Ss]?[Kk]ey=…` we want to
-        // see what URL we actually landed on — that is what separates
-        // "Beanfun changed its redirect target" from a transient
-        // network glitch, and scheme + host + path answers it.
-        //
-        // The query is dropped even though the skey is by definition
-        // *not* in it on this path: whatever else Beanfun redirects
-        // with is unknown to us, and this log now ends up in a file
-        // users paste into public issues.
-        tracing::warn!(
-            step = "GetSessionKey",
-            region = ?LoginRegion::TW,
-            final_url = %crate::core::redact::redact_uri(final_url.as_str()),
-            "session key regex did not match the redirected URL"
-        );
-        LoginError::MissingSessionKey
-    })
+    let endpoints = &client.config().endpoints;
+    let mut url = portal_default_url(client)?;
+    let mut key = None;
+    for _ in 0..5 {
+        let resp = client
+            .http_no_redirect()
+            .get(url.clone())
+            .header(header::ACCEPT, "text/html")
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await?;
+        if !resp.status().is_redirection() {
+            if resp.status().is_success() && same_origin(&url, &endpoints.newlogin_base) {
+                client.bounded_text(resp).await?;
+                return key.ok_or(LoginError::MissingSessionKey);
+            }
+            break;
+        }
+        url = redirect_target(&resp)?;
+        let is_index = endpoints.is_login_index(&url);
+        if !is_index
+            && !(same_origin(&url, &endpoints.newlogin_base)
+                && matches!(
+                    url.path().to_ascii_lowercase().as_str(),
+                    "/checkin.aspx" | "/checkin_step2.aspx" | "/login/id-pass.aspx"
+                ))
+        {
+            return Err(LoginError::InvalidUrl(
+                "unexpected TW check-in redirect".into(),
+            ));
+        }
+        if let Some(next) = session_key_from_url(&url) {
+            key = Some(next);
+        }
+        if is_index {
+            return key.ok_or(LoginError::MissingSessionKey);
+        }
+    }
+    Err(LoginError::MissingSessionKey)
 }
 
 /// HK: the default.aspx response body itself contains an OTP1 span whose
@@ -88,7 +103,6 @@ async fn get_session_key_hk(client: &BeanfunClient) -> Result<String, LoginError
         step = "GetSessionKey",
         region = ?LoginRegion::HK,
         body_len = body.len(),
-        body_preview = %crate::core::redact::scrub(truncate_chars(&body, 2000)),
         "OTP1 span regex did not match the response body"
     );
     Err(LoginError::MissingSessionKey)
@@ -109,19 +123,12 @@ fn portal_default_url(client: &BeanfunClient) -> Result<url::Url, LoginError> {
         .map_err(|e| LoginError::InvalidUrl(format!("default.aspx URL join failed: {e}")))
 }
 
-/// Extract the session key value from a TW portal redirect URL.
-///
-/// Identical to the WPF pattern `[sp][Ss]?[Kk]ey=([^&]+)` — matches
-/// `pSKey=…` (the real shape), `sKey=…`, `ssKey=…`, etc., and stops at
-/// `&` or end-of-string.
-fn session_key_from_url(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"[sp][Ss]?[Kk]ey=([^&]+)").expect("TW skey regex must compile")
-    });
-    re.captures(url)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_owned())
+fn session_key_from_url(url: &Url) -> Option<String> {
+    url.query_pairs().find_map(|(name, value)| {
+        ((name.eq_ignore_ascii_case("pSKey") || name.eq_ignore_ascii_case("skey"))
+            && !value.is_empty())
+        .then(|| value.into_owned())
+    })
 }
 
 /// Extract the session key from an HK redirect URL's `otp1` query parameter.
@@ -176,45 +183,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tw_regex_matches_capital_pskey() {
-        let url =
-            "https://tw.newlogin.beanfun.com/login/id-pass.aspx?service=999999_T0&pSKey=ABCDEF123";
-        assert_eq!(
-            session_key_from_url(url).as_deref(),
-            Some("ABCDEF123"),
-            "production URLs use capital `pSKey`; regex must match"
-        );
-    }
-
-    #[test]
-    fn tw_regex_stops_at_ampersand() {
-        let url = "https://host/path?pSKey=TOKEN&next=foo";
-        assert_eq!(session_key_from_url(url).as_deref(), Some("TOKEN"));
-    }
-
-    #[test]
-    fn tw_regex_accepts_lowercase_variants() {
-        // The WPF regex `[sp][Ss]?[Kk]ey` is permissive by design so we
-        // lock in parity.
-        assert_eq!(
-            session_key_from_url("?skey=LOW").as_deref(),
-            Some("LOW"),
-            "lowercase skey"
-        );
-        assert_eq!(
-            session_key_from_url("?pKey=PK").as_deref(),
-            Some("PK"),
-            "pKey with no middle S"
-        );
-    }
-
-    #[test]
-    fn tw_regex_returns_none_when_absent() {
-        assert_eq!(
-            session_key_from_url("https://host/no-key-here"),
-            None,
-            "absent key yields None so caller can raise MissingSessionKey"
-        );
+    fn only_exact_tw_query_keys_are_decoded_once() {
+        let extract = |query: &str| {
+            let mut url = crate::services::beanfun::Endpoints::tw().newlogin_base;
+            url.set_query(Some(query));
+            session_key_from_url(&url)
+        };
+        for key in ["pSKey", "skey", "SKEY", "pskey"] {
+            assert_eq!(
+                extract(&format!("a=b&{key}=A%2BB%26C&next=1")).as_deref(),
+                Some("A+B&C")
+            );
+        }
+        for query in ["otherSKey=bad", "pKey=bad", "next=?pSKey=bad", "skey="] {
+            assert_eq!(extract(query), None);
+        }
     }
 
     #[test]

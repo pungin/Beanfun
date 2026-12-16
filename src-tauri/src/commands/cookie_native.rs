@@ -109,7 +109,7 @@ pub fn seed_cookies_native<R: tauri::Runtime>(
             } else {
                 host
             };
-            let path = Deref::deref(cookie).path().unwrap_or("/").to_owned();
+            let path = String::from(&cookie.path);
             let secure = Deref::deref(cookie).secure().unwrap_or(false);
             let http_only = Deref::deref(cookie).http_only().unwrap_or(false);
             Some((
@@ -201,15 +201,16 @@ pub fn seed_cookies_native<R: tauri::Runtime>(
     total
 }
 
-/// Hosts whose cookies the pre-seed clear removes. Matched as a
-/// domain suffix (`login.beanfun.com`, `.beanfun.com`, …).
-const CLEAR_DOMAIN_SUFFIXES: &[&str] = &["beanfun.com"];
-
+/// Clear the legacy Beanfun domains and the TW login cookie scopes only.
 fn should_clear_domain(domain: &str) -> bool {
+    use crate::services::beanfun::client::{TW_COOKIE_DOMAIN, TW_ORIGINS};
     let d = domain.trim_start_matches('.').to_ascii_lowercase();
-    CLEAR_DOMAIN_SUFFIXES
-        .iter()
-        .any(|suffix| d == *suffix || d.ends_with(&format!(".{suffix}")))
+    // Clear the TW shared domain and these exact hosts, leaving the
+    // saved account picker and unrelated Gamania products intact.
+    d == "beanfun.com"
+        || d.ends_with(".beanfun.com")
+        || d == TW_COOKIE_DOMAIN
+        || TW_ORIGINS.contains(&format!("https://{d}").as_str())
 }
 
 /// Delete the **beanfun** cookies in the WebView2 profile of `window`
@@ -660,6 +661,12 @@ mod clear_domain_tests {
 
     #[test]
     fn beanfun_hosts_are_cleared() {
+        assert!(should_clear_domain("login.games.gamania.com"));
+        assert!(should_clear_domain(".games.gamania.com"));
+        assert!(should_clear_domain("TW.games.gamania.com"));
+        assert!(should_clear_domain("auth.games.gamania.com"));
+        assert!(!should_clear_domain("notgames.gamania.com"));
+        assert!(!should_clear_domain("play.games.gamania.com"));
         assert!(should_clear_domain("login.beanfun.com"));
         assert!(should_clear_domain("tw.newlogin.beanfun.com"));
         assert!(should_clear_domain(".beanfun.com"));

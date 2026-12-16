@@ -150,7 +150,7 @@ async fn mount_return_aspx_step3_with_token(server: &MockServer, token: &str) {
         .and(body_string_contains("AuthKey=AUTH_INNER"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str())
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str())
                 .append_header(
                     "Set-Cookie",
                     format!("bfWebToken={token}; Path=/; HttpOnly").as_str(),
@@ -170,7 +170,7 @@ async fn mount_return_aspx_step3_without_token(server: &MockServer) {
         .and(body_string_contains("AuthKey=AUTH_INNER"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str()),
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str()),
         )
         .mount(server)
         .await;
@@ -189,7 +189,7 @@ async fn mount_return_aspx_step4_with_token(server: &MockServer, token: &str) {
         .and(body_string_contains("AuthKey=OK"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str())
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str())
                 .append_header(
                     "Set-Cookie",
                     format!("bfWebToken={token}; Path=/; HttpOnly").as_str(),
@@ -211,14 +211,14 @@ async fn mount_return_aspx_step4_without_token(server: &MockServer) {
         .and(body_string_contains("AuthKey=OK"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str()),
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str()),
         )
         .mount(server)
         .await;
     mount_after_landing(server).await;
 }
 
-/// `GET /after` → `200 OK` landing page. Step 4 uses
+/// `GET /index.aspx` → `200 OK` landing page. Step 4 uses
 /// [`login_completed`] which auto-follows redirects (WPF L863
 /// parity), so the 302 above needs a reachable target or reqwest
 /// surfaces 404 as `LoginError::Unknown`. Step 3 stays on
@@ -227,7 +227,7 @@ async fn mount_return_aspx_step4_without_token(server: &MockServer) {
 /// symmetric and harmless.
 async fn mount_after_landing(server: &MockServer) {
     Mock::given(method("GET"))
-        .and(path("/after"))
+        .and(path("/index.aspx"))
         .respond_with(ResponseTemplate::new(200).set_body_string(""))
         .mount(server)
         .await;
@@ -247,6 +247,27 @@ async fn mount_happy_path(server: &MockServer) {
 // -----------------------------------------------------------------------------
 // Happy path
 // -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn direct_portal_redirect_completes_qr_without_an_extra_return_post() {
+    let server = MockServer::start().await;
+    mount_qrlogin_handshake_ok(&server).await;
+    Mock::given(path("/Login/SendLogin"))
+        .respond_with(ResponseTemplate::new(302).append_header("Location", "/"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200).append_header("Set-Cookie", "bfWebToken=direct; Path=/"),
+        )
+        .mount(&server)
+        .await;
+    let session = finalize_qr_login(&client_for(&server, LoginRegion::TW), &fake_init())
+        .await
+        .unwrap();
+    assert_eq!(session.web_token, "direct");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
 
 #[tokio::test]
 async fn happy_path_returns_session_with_step4_web_token() {
@@ -375,12 +396,6 @@ async fn step3_missing_set_cookie_is_tolerated_and_continues_to_step4() {
     // step 3's token is only a side effect — missing it is NOT a
     // fatal condition.
     //
-    // Before this test was flipped (2026-04-16 hotfix), a strict
-    // `MissingWebToken` at step 3 surfaced to the UI as
-    // `auth.missing_web_token` even on fully-valid QR sessions,
-    // because beanfun's live TW server does sometimes omit the
-    // `Set-Cookie` header on this hop. See `qr_finalize.rs` module
-    // "Leniency on missing bfWebToken" section.
     let server = MockServer::start().await;
     mount_qrlogin_handshake_ok(&server).await;
     mount_send_login_happy(&server).await;
@@ -402,6 +417,12 @@ async fn step3_missing_set_cookie_is_tolerated_and_continues_to_step4() {
     // If step 3 had erred (pre-hotfix behaviour), we'd see exactly
     // ONE return.aspx hit instead of two.
     let received = server.received_requests().await.unwrap();
+    assert!(
+        !received
+            .iter()
+            .any(|r| r.url.path().ends_with("/echo_token.ashx")),
+        "QR finalization must not call echo_token"
+    );
     let return_aspx_hits = received
         .iter()
         .filter(|r| r.url.path() == "/beanfun_block/bflogin/return.aspx")

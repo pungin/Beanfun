@@ -91,23 +91,35 @@ pub(crate) fn ensure_success(resp: &reqwest::Response, step: &str) -> Result<(),
     Ok(())
 }
 
-/// Apply the exact header set that WPF's `SetJsonHeaders` installs before
-/// any JSON-bodied login call (CheckAccountType, AccountLogin).
-///
-/// Factored out here because both call sites send the **same** four
-/// headers; keeping a single helper means a future protocol tweak only
-/// needs to be applied in one place.
-///
-/// Note: `Content-Type: application/json; charset=utf-8` is **not** set
-/// explicitly — reqwest's `.json(&body)` adds it automatically, which
-/// byte-matches what WPF's `Headers[HttpRequestHeader.ContentType]`
-/// assignment emits.
-pub(crate) fn apply_json_headers(
-    rb: reqwest::RequestBuilder,
+/// Resolve against the response URL, including relative Location headers.
+/// Each caller checks the destination for its own phase before sending.
+pub(crate) fn redirect_target(resp: &reqwest::Response) -> Result<url::Url, LoginError> {
+    if !matches!(resp.status().as_u16(), 301..=303 | 307 | 308) {
+        return Err(LoginError::InvalidUrl(
+            "unexpected login redirect status".into(),
+        ));
+    }
+    resp.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .filter(|location| !location.trim().is_empty())
+        .and_then(|location| resp.url().join(location).ok())
+        .ok_or_else(|| LoginError::InvalidUrl("missing or invalid login redirect".into()))
+}
+
+/// Both login phases must post to the same origin with the same form token.
+/// Refuse to replay these requests (in particular, the password) on redirects.
+fn login_post(
+    client: &BeanfunClient,
+    url: url::Url,
     verification_token: &str,
     referer: &str,
 ) -> reqwest::RequestBuilder {
-    rb.header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+    let origin = url.origin().ascii_serialization();
+    client
+        .http_no_redirect()
+        .post(url)
+        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
         .header(reqwest::header::REFERER, referer)
         .header("X-Requested-With", "XMLHttpRequest")
         .header("RequestVerificationToken", verification_token)
@@ -128,8 +140,11 @@ pub(crate) fn apply_json_headers(
         .header("Sec-Fetch-Dest", "empty")
         // A same-origin browser fetch always carries an `Origin` header on a
         // POST; reqwest does not add one, and its absence is a bot tell.
-        // These login steps are TW-only, so the host is fixed.
-        .header(reqwest::header::ORIGIN, "https://login.beanfun.com")
+        .header(reqwest::header::ORIGIN, origin)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/json; charset=utf-8",
+        )
     // NOTE: deliberately NOT sending `Cache-Control`/`Pragma: no-cache`.
     // beanfun's login page issues a plain `fetch()` for CheckAccountType /
     // AccountLogin, and a plain fetch does NOT add those headers — sending
@@ -149,80 +164,38 @@ pub(crate) fn message_demands_recaptcha(message: &str) -> bool {
     message.contains("機器人")
 }
 
-/// Read `bfWebToken` from `client`'s shared cookie jar, scoped to the
-/// portal host (TW: `tw.beanfun.com`; HK: `bfweb.hk.beanfun.com`).
-///
-/// # Shared ownership
-///
-/// Two callers need exactly this lookup shape — HK Regular / TOTP / QR
-/// via [`completed::login_completed`], and GamePass via
-/// [`gamepass::try_complete_gamepass_login`]. Both follow the WPF
-/// `BeanfunClient.cs::GetCookie("bfWebToken")` (L153-163) pattern of
-/// querying `CookieContainer.GetCookies(new Uri("https://{portal_host}/"))`
-/// (L144-150) — i.e. the cookie set whose `Domain` attribute
-/// domain-matches the portal host, per RFC 6265 §5.1.3.
-///
-/// Hoisting the helper here keeps the "portal-origin scoping + mutex
-/// lock + case-insensitive name match" policy in one place. A future
-/// flow that also needs `bfWebToken` lookup (e.g. multi-session
-/// diagnostics) picks it up for free; a future policy change
-/// (different cookie name / broader scope) lands in exactly one
-/// location.
-///
-/// # Why scope matters
-///
-/// During the login redirect chain, beanfun sets `bfWebToken` on one
-/// of the later hops — often with `Domain=.beanfun.com` or a
-/// `portal_host`-specific Domain. An earlier hop may emit an
-/// unrelated cookie (e.g. an auth session-id on `login.beanfun.com`)
-/// that would NOT be visible to the portal host. `CookieStore::matches`
-/// performs the same RFC 6265 visibility check WPF's `GetCookies(Uri)`
-/// does, so feeding it the portal URL gives us exactly the cookie set
-/// WPF would have seen.
-///
-/// Returns `None` when no `bfWebToken` cookie is visible from the
-/// portal origin. The caller decides how to surface the miss — HK
-/// Regular / QR / TOTP raise [`LoginError::MissingWebToken`] (WPF
-/// L868-872 `if (this.webtoken == "") { errmsg = "LoginNoWebtoken"; }`);
-/// GamePass treats it as "navigation isn't finished yet" and waits
-/// for the next page load (WPF `GamePassBrowser.TryCompleteLogin`
-/// L143-144 early-returns silently).
-pub(super) fn read_bfwebtoken_from_jar(client: &BeanfunClient) -> Option<String> {
-    let portal_base = &client.config().endpoints.portal_base;
+/// Capture every unexpired token visible to the portal root. When a host
+/// and a parent both set bfWebToken, expiring one must not make the other
+/// look newly issued.
+pub(super) fn portal_tokens(client: &BeanfunClient) -> Vec<String> {
     let store = client.cookie_store();
     let guard = store
         .lock()
         .expect("cookie store mutex must not be poisoned");
     guard
-        .matches(portal_base)
+        .matches(&client.config().endpoints.portal_base)
         .into_iter()
-        .find(|c| c.name().eq_ignore_ascii_case("bfWebToken"))
+        .filter(|c| c.name().eq_ignore_ascii_case("bfWebToken") && !c.value().trim().is_empty())
         .map(|c| c.value().to_owned())
+        .collect()
+}
+
+/// Preserve HK's first-match lookup. Reject conflicting TW sessions instead
+/// of choosing one based on the cookie store's iteration order.
+pub(super) fn read_bfwebtoken_from_jar(client: &BeanfunClient) -> Option<String> {
+    let mut tokens = portal_tokens(client).into_iter();
+    let token = tokens.next()?;
+    if client.config().region == super::LoginRegion::TW && tokens.any(|other| other != token) {
+        return None;
+    }
+    Some(token)
 }
 
 // -----------------------------------------------------------------------------
 // Shared response-parsing helpers
 // -----------------------------------------------------------------------------
 
-/// Upper bound on the body snippet we include in the `tracing::warn!`
-/// emitted by [`parse_step_json`]. Picked at 500 **chars** (not bytes)
-/// so multi-byte CJK responses don't get truncated mid-codepoint.
-const BODY_LOG_PREVIEW_CHARS: usize = 500;
-
-/// Parse a JSON body returned by a login step, emitting a
-/// `tracing::warn!` on failure that includes a bounded body preview.
-///
-/// Centralises the "try to parse, log body on error" pattern used by
-/// every JSON-bodied login step so operators have enough context to
-/// diagnose a server response-shape regression without having to
-/// redeploy a debug build. The full body is **not** logged — we cap
-/// at `BODY_LOG_PREVIEW_CHARS` chars so a mis-routed page-sized
-/// response (e.g. HTML error page) doesn't blow up the log volume.
-///
-/// The input is always already bounded by [`crate::services::beanfun::
-/// BeanfunClient::bounded_text`], so the preview cap is defence in
-/// depth against a future caller that forgets that guard — not a
-/// substitute for it.
+/// Report only the parse location and size. Login responses may contain secrets.
 pub(crate) fn parse_step_json<T>(text: &str, step: &str) -> Result<T, LoginError>
 where
     T: serde::de::DeserializeOwned,
@@ -230,23 +203,13 @@ where
     serde_json::from_str(text).map_err(|e| {
         tracing::warn!(
             step,
-            error = %e,
-            body_preview = %crate::core::redact::scrub(truncate_chars(text, BODY_LOG_PREVIEW_CHARS)),
+            line = e.line(),
+            column = e.column(),
+            body_len = text.len(),
             "login step JSON parse failed"
         );
         LoginError::from(e)
     })
-}
-
-/// Return a borrowed prefix of `s` up to `max_chars` Unicode scalar
-/// values. Cheap O(max_chars) scan; caller is expected to treat the
-/// return as "at most N characters" — the rest of the string is
-/// silently dropped.
-fn truncate_chars(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => &s[..byte_idx],
-        None => s,
-    }
 }
 
 /// Serde `deserialize_with` helper mimicking Newtonsoft
@@ -466,27 +429,7 @@ mod helper_tests {
     }
 
     #[test]
-    fn truncate_chars_returns_full_str_when_shorter_than_max() {
-        assert_eq!(truncate_chars("hi", 10), "hi");
-    }
-
-    #[test]
-    fn truncate_chars_caps_multibyte_input_without_splitting_codepoint() {
-        // "中文字符" = 4 chars, each 3 bytes → 12 bytes total.
-        // `truncate_chars(_, 2)` must return exactly "中文" (6 bytes,
-        // 2 chars) — not 2 bytes, which would land mid-codepoint.
-        let out = truncate_chars("中文字符", 2);
-        assert_eq!(out, "中文");
-    }
-
-    #[test]
     fn parse_step_json_surfaces_login_error_on_malformed_body() {
-        // Smoke test that the wrapper returns `LoginError::Json` (via
-        // the `#[from] serde_json::Error` conversion) rather than the
-        // raw serde error. The `tracing::warn!` side-effect is not
-        // asserted — `tracing-test` isn't pulled in as a dev-dep for
-        // this crate; the structured fields are covered by manual
-        // inspection plus the `truncate_chars` tests above.
         #[derive(Debug, serde::Deserialize)]
         struct T {
             #[allow(dead_code)]

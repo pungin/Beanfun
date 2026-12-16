@@ -39,7 +39,7 @@ pub async fn get_login_index(client: &BeanfunClient, skey: &str) -> Result<Login
     let index_url = client.login_url_with_skey("Login/Index", skey)?;
 
     let resp = client
-        .http()
+        .http_no_redirect()
         .get(index_url.clone())
         .header(header::ACCEPT, "text/html")
         .send()

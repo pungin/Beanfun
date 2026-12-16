@@ -11,12 +11,12 @@
 //!
 //! ```csharp
 //! SetBaseHeaders(true, "application/json, text/plain, */*",
-//!                "https://login.beanfun.com/Login/Index?pSKey={skey}");
-//! Headers.Set("Origin", "https://login.beanfun.com");
+//!                "https://login.games.gamania.com/Login/Index?pSKey={skey}");
+//! Headers.Set("Origin", "https://login.games.gamania.com");
 //! Headers.Set("RequestVerificationToken", qrcodeclass.requestVerificationToken);
 //! NameValueCollection payload = new NameValueCollection(); // empty
 //! string response = UploadString(
-//!     "https://login.beanfun.com/QRLogin/CheckLoginStatus",
+//!     "https://login.games.gamania.com/QRLogin/CheckLoginStatus",
 //!     payload,
 //! );
 //! ```
@@ -89,8 +89,8 @@
 use reqwest::header;
 use serde::Deserialize;
 
+use super::ensure_success;
 use super::qr_init::QrLoginInit;
-use super::{ensure_success, truncate_chars, BODY_LOG_PREVIEW_CHARS};
 use crate::services::beanfun::{BeanfunClient, LoginError, LoginRegion};
 
 /// One round-trip's worth of state from `QRLogin/CheckLoginStatus`.
@@ -152,7 +152,7 @@ pub async fn poll_qr_login_status(
     let referer_url = client.login_url_with_skey("Login/Index", &init.skey)?;
     // `Url::origin().ascii_serialization()` yields `scheme://host[:port]`
     // with no trailing slash and no path — byte-equal to WPF's
-    // hardcoded `"https://login.beanfun.com"` literal at L620 when the
+    // hardcoded `"https://login.games.gamania.com"` literal at L620 when the
     // login_base is the production URL, and yields the equivalent
     // mock origin in tests.
     let origin = client
@@ -185,7 +185,7 @@ pub async fn poll_qr_login_status(
     //   (observed live 2026-04-18). An explicit zero-length header
     //   restores byte-equal wire parity with WPF's `UploadString`.
     let mut req = client
-        .http()
+        .http_no_redirect()
         .post(url)
         .header(header::ACCEPT, "application/json, text/plain, */*")
         .header(header::REFERER, referer_url.as_str())
@@ -208,18 +208,11 @@ pub async fn poll_qr_login_status(
     // dedicated `QrJsonParseFailed` variant to keep the WPF
     // `errmsg = "LoginJsonParseFailed"` mapping intact.
     //
-    // Diagnostic (same pattern as `session_key.rs` regex-miss and
-    // `send_login.rs` empty-scrape paths from the D3 observability
-    // commit): log a bounded `body_preview` so a server-side wire
-    // shape regression (e.g. `ResultMessage` field returned as an
-    // integer à la P3 parity fix) is identifiable from one tracing
-    // line instead of a silent frontend banner. The error code
-    // itself (`auth.qr_json_parse_failed`) doesn't change.
     let parsed: PollResponse = serde_json::from_str(&body).map_err(|e| {
         tracing::warn!(
             step = "qr_poll",
-            error = %e,
-            body_preview = %crate::core::redact::scrub(truncate_chars(&body, BODY_LOG_PREVIEW_CHARS)),
+            line = e.line(),
+            body_len = body.len(),
             "QR poll response JSON parse failed",
         );
         LoginError::QrJsonParseFailed
@@ -235,18 +228,10 @@ pub async fn poll_qr_login_status(
         Some("Wait Login") => Ok(QrPollOutcome::WaitLogin),
         Some("Token Expired") => Ok(QrPollOutcome::TokenExpired),
         Some("Success") => Ok(QrPollOutcome::Approved),
-        other => {
-            // Unknown / absent `ResultMessage` → mirror WPF's
-            // `errmsg = response; return -1` fall-through. Log the
-            // preview **before** moving `body` into the error so a
-            // future beanfun release that adds a new status (e.g.
-            // `"RateLimited"`) surfaces in the logs as a clear
-            // regression signal rather than just a user-visible
-            // error banner.
+        _ => {
             tracing::warn!(
                 step = "qr_poll",
-                result_message = ?other,
-                body_preview = %crate::core::redact::scrub(truncate_chars(&body, BODY_LOG_PREVIEW_CHARS)),
+                body_len = body.len(),
                 "QR poll returned unknown ResultMessage",
             );
             Err(LoginError::ServerMessage(body))

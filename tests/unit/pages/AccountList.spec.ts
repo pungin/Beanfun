@@ -2959,7 +2959,7 @@ describe('AccountList page', () => {
    * `tests/unit/composables/useInAppBrowser.spec.ts`).
    */
   describe('P12.4-followup-B-fix F8 — Customer Service link', () => {
-    it('TW session → openInAppBrowser called with tw.beanfun.com URL', async () => {
+    it('TW session → openInAppBrowser called with tw.games.gamania.com URL', async () => {
       vi.mocked(commands.getAccounts).mockReturnValueOnce(ok(EMPTY_LIST))
       vi.mocked(commands.openInAppBrowser).mockReturnValueOnce(ok(null))
 
@@ -2973,7 +2973,7 @@ describe('AccountList page', () => {
 
       expect(commands.openInAppBrowser).toHaveBeenCalledTimes(1)
       expect(commands.openInAppBrowser).toHaveBeenCalledWith(
-        'https://tw.beanfun.com/customerservice/www/main.aspx',
+        'https://tw.games.gamania.com/customerservice/www/main.aspx',
       )
     })
 

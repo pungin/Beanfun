@@ -104,7 +104,7 @@ export type LoginMethod = (typeof LOGIN_METHOD)[keyof typeof LOGIN_METHOD]
  * equivalent is `commands.openInAppBrowser` (followup-B B2)
  * which builds a fresh `tauri::WebviewWindow` per call with the
  * logged-in `BeanfunClient` cookies pre-seeded. Both
- * `tw.beanfun.com` + `bfweb.hk.beanfun.com` sit inside the
+ * `tw.games.gamania.com` + `bfweb.hk.beanfun.com` sit inside the
  * backend `web_browser::ALLOWED_HOSTS` allowlist so the page
  * renders embedded — same UX as WPF — instead of falling back
  * to the system browser. The same composable also services
@@ -115,13 +115,16 @@ export type LoginMethod = (typeof LOGIN_METHOD)[keyof typeof LOGIN_METHOD]
  * is the correct host (NOT `hk.beanfun.com`); they're different
  * Beanfun sub-properties and the wrong one returns a 404 page.
  */
+export const TW_PORTAL_HOST = 'tw.games.gamania.com'
+export const TW_PORTAL = `https://${TW_PORTAL_HOST}`
+
 export const LOGIN_EXTERNAL_URLS = {
   register: {
-    TW: 'https://tw.beanfun.com/TW/signup/Join_beanfun_signup.aspx?service=999999_T0',
+    TW: `${TW_PORTAL}/TW/signup/Join_beanfun_signup.aspx?service=999999_T0`,
     HK: 'https://bfweb.hk.beanfun.com/beanfun_web_ap/signup/preregistration.aspx?service=999999_T0',
   },
   forgotPwd: {
-    TW: 'https://tw.beanfun.com/member/forgot_pwd.aspx',
+    TW: `${TW_PORTAL}/member/forgot_pwd.aspx`,
     HK: 'https://bfweb.hk.beanfun.com/member/forgot_pwd.aspx',
   },
 } as const

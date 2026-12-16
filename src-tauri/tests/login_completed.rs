@@ -18,7 +18,7 @@
 //!   `bfWebToken` after the redirect chain settles.
 //!
 //! Because `login_completed` follows redirects (WPF parity), every
-//! `return.aspx` mock here also mounts a `GET /after` landing page
+//! `return.aspx` mock here also mounts a `GET /index.aspx` landing page
 //! so reqwest's auto-follow has somewhere to land without surfacing
 //! a 404 as `LoginError::Unknown`. See [`mount_after_landing`].
 
@@ -43,7 +43,7 @@ async fn mount_return_aspx_with_token(server: &MockServer, token: &str) {
         .and(path("/beanfun_block/bflogin/return.aspx"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str())
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str())
                 .append_header(
                     "Set-Cookie",
                     format!("bfWebToken={token}; Path=/; HttpOnly").as_str(),
@@ -61,23 +61,23 @@ async fn mount_return_aspx_without_token(server: &MockServer) {
         .and(path("/beanfun_block/bflogin/return.aspx"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str()),
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str()),
         )
         .mount(server)
         .await;
     mount_after_landing(server).await;
 }
 
-/// `GET /after` → `200 OK` landing page. Required because
+/// `GET /index.aspx` → `200 OK` landing page. Required because
 /// `login_completed` follows 302s via [`BeanfunClient::http`] (WPF
 /// parity with L863's `UploadString` auto-follow), so the mocked 302
-/// above points to `/after` which must exist or reqwest surfaces the
+/// above points to `/index.aspx` which must exist or reqwest surfaces the
 /// 404 as `LoginError::Unknown`. The body is intentionally empty —
 /// `login_completed` discards the response body, it only cares about
 /// the cookie jar state after the chain settles.
 async fn mount_after_landing(server: &MockServer) {
     Mock::given(method("GET"))
-        .and(path("/after"))
+        .and(path("/index.aspx"))
         .respond_with(ResponseTemplate::new(200).set_body_string(""))
         .mount(server)
         .await;
@@ -177,7 +177,7 @@ async fn post_body_contains_session_key_and_akey_url_encoded() {
         .and(body_string_contains("ServiceAccountSN=0"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str())
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str())
                 .append_header(
                     "Set-Cookie",
                     format!("bfWebToken={WEB_TOKEN}; Path=/").as_str(),
@@ -213,7 +213,7 @@ async fn post_body_has_empty_service_code_and_region_fields() {
         .and(body_string_contains("ServiceRegion=&"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str())
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str())
                 .append_header(
                     "Set-Cookie",
                     format!("bfWebToken={WEB_TOKEN}; Path=/").as_str(),
@@ -282,27 +282,27 @@ async fn bfwebtoken_set_on_late_redirect_hop_still_lands_on_session() {
     // hop in the chain, invisible to the first-302 scrape.
     //
     // This test locks the fix: the initial 302 carries no
-    // `bfWebToken`; the redirect target (`/after`) is where the cookie
+    // `bfWebToken`; the redirect target (`/index.aspx`) is where the cookie
     // is finally set. With auto-redirect + jar read we capture it.
     // With the old "scrape the first 302" strategy we would NOT, and
     // this test would fail with `MissingWebToken`.
     let server = MockServer::start().await;
 
-    // First hop: 302 → /after, but NO `bfWebToken` Set-Cookie.
+    // First hop: 302 → /index.aspx, but NO `bfWebToken` Set-Cookie.
     Mock::given(method("POST"))
         .and(path("/beanfun_block/bflogin/return.aspx"))
         .respond_with(
             ResponseTemplate::new(302)
-                .append_header("Location", format!("{}/after", server.uri()).as_str()),
+                .append_header("Location", format!("{}/index.aspx", server.uri()).as_str()),
         )
         .mount(&server)
         .await;
 
-    // Second hop (`/after`): 200 with the canonical `bfWebToken`.
+    // Second hop (`/index.aspx`): 200 with the canonical `bfWebToken`.
     // Mirrors beanfun's observed traffic where the final landing
     // page is where the portal-scoped `bfWebToken` arrives.
     Mock::given(method("GET"))
-        .and(path("/after"))
+        .and(path("/index.aspx"))
         .respond_with(
             ResponseTemplate::new(200)
                 .append_header(

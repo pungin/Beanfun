@@ -291,7 +291,7 @@ describe('VerifyPage', () => {
     mockGetVerifyPageInfo.mockReturnValueOnce(ok(FAKE_PAGE))
     mockGetVerifyCaptcha.mockReturnValueOnce(ok(FAKE_CAPTCHA))
 
-    const ctx = mountForm('https://tw.beanfun.com/AdvanceCheck.aspx?xyz')
+    const ctx = mountForm('https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?xyz')
     const wrapper = await ctx.mountIt()
 
     expect(wrapper.text()).toContain(i18nMessages['zh-TW'].loginVerify.title)
@@ -313,7 +313,7 @@ describe('VerifyPage', () => {
     mockGetVerifyPageInfo.mockReturnValueOnce(ok(FAKE_PAGE))
     mockGetVerifyCaptcha.mockReturnValueOnce(ok(FAKE_CAPTCHA))
 
-    const url = 'https://tw.beanfun.com/AdvanceCheck.aspx?token=abc'
+    const url = 'https://auth.games.gamania.com/LoginCheck/AdvanceCheck.aspx?token=abc'
     const ctx = mountForm(url)
     await ctx.mountIt()
 

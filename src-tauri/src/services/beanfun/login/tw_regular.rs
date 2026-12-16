@@ -33,7 +33,7 @@
 
 use super::{
     account_login, check_account_type, get_login_index, get_session_key, post_return_aspx,
-    send_login, AccountLoginOutcome, CheckAccountOutcome,
+    send_login, send_login::SendLoginOutcome, AccountLoginOutcome, CheckAccountOutcome,
 };
 use crate::services::beanfun::{BeanfunClient, Credentials, LoginError, LoginRegion, Session};
 
@@ -238,13 +238,16 @@ async fn run_from_login(
         AccountLoginOutcome::Success => {
             // WPF L124 — TW Regular's SendLogin Accept header. Differs from
             // the QR flow's Accept; see `login/send_login.rs` module docs.
-            let form = send_login(
+            let outcome = send_login(
                 client,
                 &ctx.index_url,
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
             .await?;
-            let web_token = post_return_aspx(client, &form).await?;
+            let web_token = match outcome {
+                SendLoginOutcome::Form(form) => post_return_aspx(client, &form).await?,
+                SendLoginOutcome::Redirected { web_token } => web_token,
+            };
 
             tracing::info!(
                 step = "TwRegular",

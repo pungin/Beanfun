@@ -4,13 +4,9 @@
 //!
 //! # Why two underlying clients?
 //!
-//! `reqwest::Client` sets the redirect policy at client construction time,
-//! not per request. The WPF flow requires one specific call
-//! (`POST return.aspx`) to **not** follow the 302 so we can grab the
-//! `Set-Cookie: bfWebToken=…` header before it is swallowed by the redirect
-//! hop. We therefore hold two clients that share the **same cookie store**:
-//! a default "follow redirects" one for every normal call, and a
-//! no-redirect one for the Set-Cookie-capturing call.
+//! Login and verification validate each redirect before sending the next
+//! request. Other calls, including HK login, use the redirect-following
+//! client. Both clients share a single cookie store.
 //!
 //! # Cookie jar
 //!
@@ -49,7 +45,7 @@ use super::error::LoginError;
 /// happened to work, but the HK server has since tightened its check.
 ///
 /// Keep the Chrome major version in sync with the `sec-ch-ua` client-hint
-/// in `login::apply_json_headers` — a UA-vs-`sec-ch-ua` version mismatch is
+/// in `login::login_post` — a UA-vs-`sec-ch-ua` version mismatch is
 /// itself a bot signal (issues #313/#315/#318, task spec §8). Verified
 /// against a live Chrome 150 capture 2026-07-08.
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
@@ -108,7 +104,7 @@ pub const DEFAULT_MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
     Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, specta::Type,
 )]
 pub enum LoginRegion {
-    /// Taiwan — `tw.beanfun.com` portal, `login.beanfun.com` login host.
+    /// Taiwan — `tw.games.gamania.com` portal, `login.games.gamania.com` login host.
     TW,
     /// Hong Kong — `bfweb.hk.beanfun.com` portal, `login.hk.beanfun.com`
     /// login host.
@@ -130,17 +126,31 @@ impl LoginRegion {
     }
 }
 
+// Keep WebView entry points, allowlists and HTTP requests on the same origins.
+pub(crate) const TW_LOGIN: &str = "https://login.games.gamania.com";
+pub(crate) const TW_PORTAL: &str = "https://tw.games.gamania.com";
+pub(crate) const TW_AUTH: &str = "https://auth.games.gamania.com";
+#[cfg(target_os = "windows")]
+pub(crate) const TW_COOKIE_DOMAIN: &str = "games.gamania.com";
+pub(crate) const TW_ORIGINS: [&str; 3] = [TW_PORTAL, TW_LOGIN, TW_AUTH];
+
+/// Compare the whole configured origin (including scheme and port).
+/// URL origins alone do not exclude embedded credentials.
+pub(crate) fn same_origin(url: &Url, base: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none() && url.origin() == base.origin()
+}
+
 /// Set of base URLs used by one login flow.
 ///
 /// Split out from [`ClientConfig`] so tests can swap in a wiremock server
 /// (via [`Endpoints::custom`]) without having to set up a full config.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
-    /// Login host: `https://login.beanfun.com/` (TW) or
+    /// Login host: `https://login.games.gamania.com/` (TW) or
     /// `https://login.hk.beanfun.com/` (HK). Every `/Login/…` path joins
     /// onto this base.
     pub login_base: Url,
-    /// Portal host: `https://tw.beanfun.com/` (TW) or
+    /// Portal host: `https://tw.games.gamania.com/` (TW) or
     /// `https://bfweb.hk.beanfun.com/` (HK). Holds `beanfun_block/bflogin`
     /// and the `return.aspx` redirect target.
     pub portal_base: Url,
@@ -148,32 +158,46 @@ pub struct Endpoints {
     /// (`CheckIsRegisteDevice` / `bfAPPAutoLogin.ashx`) and the
     /// generic-handler logout endpoints.
     ///
-    /// **Both regions point at `https://tw.newlogin.beanfun.com/`**
-    /// because WPF `BeanfunClient.Login.cs::CheckIsRegisteDevice`
-    /// L675-676 hardcodes that exact URL regardless of
-    /// `App.LoginRegion`. The HK flow triggers the same polling
-    /// endpoint when the server rendered a `pollRequest(...)` script
-    /// on either the HK Regular or TOTP branch (L273-281 / L378-386),
-    /// so HK must route the poll back to the TW newlogin host to
-    /// match the WPF reference byte-for-byte.
+    /// HK retains the legacy TW device-registration callback.
     pub newlogin_base: Url,
 }
 
 impl Endpoints {
+    pub(crate) fn is_login_index(&self, url: &Url) -> bool {
+        same_origin(url, &self.login_base) && url.path().eq_ignore_ascii_case("/Login/Index")
+    }
+
+    /// Match portal paths, never a return URL inside an error page's query.
+    pub(crate) fn is_portal_landing(&self, url: &Url) -> bool {
+        same_origin(url, &self.portal_base)
+            && !url.query_pairs().any(|(key, value)| {
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "error" | "errorcode" | "error_code" | "errormessage"
+                ) && !value.is_empty()
+                    && value != "0"
+            })
+            && matches!(
+                url.path().to_ascii_lowercase().as_str(),
+                "/" | "/tw/"
+                    | "/index.aspx"
+                    | "/tw/index.aspx"
+                    | "/beanfun_block/bflogin/return.aspx"
+            )
+    }
+
     /// Hardcoded production endpoints for the TW login flow.
     pub fn tw() -> Self {
         Self {
-            login_base: Url::parse("https://login.beanfun.com/").expect("static URL"),
-            portal_base: Url::parse("https://tw.beanfun.com/").expect("static URL"),
-            newlogin_base: Url::parse("https://tw.newlogin.beanfun.com/").expect("static URL"),
+            login_base: Url::parse(TW_LOGIN).expect("static URL"),
+            portal_base: Url::parse(TW_PORTAL).expect("static URL"),
+            newlogin_base: Url::parse(TW_AUTH).expect("static URL"),
         }
     }
 
     /// Hardcoded production endpoints for the HK login flow.
     ///
-    /// `newlogin_base` intentionally points at the **TW** newlogin
-    /// host — see the [`Endpoints::newlogin_base`] doc comment for
-    /// why this is WPF-correct despite looking cross-region.
+    /// The HK registered-device callback remains on the legacy identity host.
     pub fn hk() -> Self {
         Self {
             login_base: Url::parse("https://login.hk.beanfun.com/").expect("static URL"),
@@ -289,9 +313,7 @@ impl BeanfunClient {
         &self.http
     }
 
-    /// HTTP client that does **not** follow redirects. Used for the single
-    /// `return.aspx` POST where we need to read `Set-Cookie` on the 302
-    /// response before the redirect hop drops the cookie.
+    /// Use for requests that must inspect or restrict the next hop.
     pub fn http_no_redirect(&self) -> &reqwest::Client {
         &self.http_no_redirect
     }
@@ -309,20 +331,13 @@ impl BeanfunClient {
     /// an escape hatch for the rare case that needs direct jar
     /// access without going through reqwest's request loop.
     ///
-    /// Currently the only caller is `tests/login_then_logout.rs`,
-    /// which inspects the jar after [`super::login::logout()`]
-    /// returns to lock the deliberate "logout never clears the jar"
-    /// policy — see the "Cookie jar" section in
-    /// [`mod@super::login::logout`]'s module docs for the rationale.
-    /// Future flows that need jar inspection (e.g. multi-session
-    /// diagnostics) can use this same accessor.
     pub fn cookie_store(&self) -> Arc<CookieStoreMutex> {
         Arc::clone(&self.cookie_store)
     }
 
     /// Build a URL rooted at `endpoints.login_base`, e.g.
     /// `login_url("Login/Index")` →
-    /// `https://login.beanfun.com/Login/Index`.
+    /// `https://login.games.gamania.com/Login/Index`.
     pub(crate) fn login_url(&self, path: &str) -> Result<url::Url, LoginError> {
         self.config
             .endpoints
@@ -346,7 +361,7 @@ impl BeanfunClient {
 
     /// Build a URL rooted at `endpoints.portal_base`, e.g.
     /// `portal_url("beanfun_block/bflogin/return.aspx")` →
-    /// `https://tw.beanfun.com/beanfun_block/bflogin/return.aspx`.
+    /// `https://tw.games.gamania.com/beanfun_block/bflogin/return.aspx`.
     pub(crate) fn portal_url(&self, path: &str) -> Result<url::Url, LoginError> {
         self.config
             .endpoints
@@ -357,7 +372,7 @@ impl BeanfunClient {
 
     /// Build a URL rooted at `endpoints.newlogin_base`, e.g.
     /// `newlogin_url("generic_handlers/erase_token.ashx")` →
-    /// `https://tw.newlogin.beanfun.com/generic_handlers/erase_token.ashx`.
+    /// `https://auth.games.gamania.com/generic_handlers/erase_token.ashx`.
     /// Mirrors the existing [`Self::login_url`] / [`Self::portal_url`]
     /// pattern; first user is the logout flow's `erase_token.ashx`
     /// POST and the TW-region `logout.aspx` GET.
@@ -418,7 +433,7 @@ impl BeanfunClient {
     ///
     /// | Region | Endpoint                                                              |
     /// |--------|-----------------------------------------------------------------------|
-    /// | TW     | `https://tw.beanfun.com/beanfun_block/generic_handlers/echo_token.ashx?webtoken=1` |
+    /// | TW     | `https://tw.games.gamania.com/beanfun_block/generic_handlers/echo_token.ashx?webtoken=1` |
     /// | HK     | `https://bfweb.hk.beanfun.com/beanfun_block/generic_handlers/echo_token.ashx?webtoken=1` |
     ///
     /// Both live on `portal_base`, so we reuse [`portal_url`] rather
@@ -513,7 +528,7 @@ fn build_http_client(
 /// matching MapleLink and keeping beanfun's risk engine from flagging the
 /// session on a bare GET. The variable, per-request headers (`Accept`,
 /// `Referer`, `Origin`, `Sec-Fetch-*`, `RequestVerificationToken`, …) are still
-/// added at each call site (see `login::apply_json_headers`), since they differ
+/// added at each call site (see `login::login_post`), since they differ
 /// by request kind. The User-Agent is set separately via `.user_agent(...)`.
 fn browser_default_headers() -> reqwest::header::HeaderMap {
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_LANGUAGE};
@@ -549,12 +564,9 @@ mod tests {
     #[test]
     fn endpoints_tw_has_production_urls() {
         let ep = Endpoints::tw();
-        assert_eq!(ep.login_base.as_str(), "https://login.beanfun.com/");
-        assert_eq!(ep.portal_base.as_str(), "https://tw.beanfun.com/");
-        assert_eq!(
-            ep.newlogin_base.as_str(),
-            "https://tw.newlogin.beanfun.com/"
-        );
+        assert_eq!(ep.login_base.as_str(), "https://login.games.gamania.com/");
+        assert_eq!(ep.portal_base.as_str(), "https://tw.games.gamania.com/");
+        assert_eq!(ep.newlogin_base.as_str(), "https://auth.games.gamania.com/");
     }
 
     #[test]
@@ -602,7 +614,7 @@ mod tests {
     fn login_url_joins_onto_login_base() {
         let client = BeanfunClient::new(ClientConfig::default()).unwrap();
         let url = client.login_url("Login/Index").unwrap();
-        assert_eq!(url.as_str(), "https://login.beanfun.com/Login/Index");
+        assert_eq!(url.as_str(), "https://login.games.gamania.com/Login/Index");
     }
 
     #[test]
@@ -629,7 +641,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             url.as_str(),
-            "https://tw.beanfun.com/beanfun_block/bflogin/return.aspx"
+            "https://tw.games.gamania.com/beanfun_block/bflogin/return.aspx"
         );
     }
 
@@ -639,12 +651,9 @@ mod tests {
         let url = client
             .newlogin_url("generic_handlers/erase_token.ashx")
             .unwrap();
-        // Both TW and HK Endpoints point newlogin_base at the same TW
-        // host — see the `Endpoints::newlogin_base` doc for why HK is
-        // intentionally cross-region here.
         assert_eq!(
             url.as_str(),
-            "https://tw.newlogin.beanfun.com/generic_handlers/erase_token.ashx"
+            "https://auth.games.gamania.com/generic_handlers/erase_token.ashx"
         );
     }
 

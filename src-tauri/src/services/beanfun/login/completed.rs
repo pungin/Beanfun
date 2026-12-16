@@ -1,5 +1,4 @@
-//! Shared "login tail" — the final hop that **every** login flow
-//! funnels through.
+//! Five-field return form for HK Regular, TOTP and the TW QR form flow.
 //!
 //! # WPF reference
 //!
@@ -33,37 +32,12 @@
 //! shape, so they call [`login_completed`] instead of rebuilding the
 //! form by hand.
 //!
-//! # Wire shape — auto-redirect + cookie-jar read (WPF L863-868 parity)
+//! # Redirects and cookie scope
 //!
-//! Unlike TW Regular's inline `return.aspx` (which uses
-//! [`super::post_return_aspx`] on a no-redirect client and scrapes
-//! `Set-Cookie` from the **immediate** 302), `LoginCompleted` talks
-//! to a different server surface: WPF L863 posts the five-field form
-//! via `UploadString` (auto-follow enabled because no
-//! `redirect = false` override is in scope — see WPF L921 in
-//! `SetBaseHeaders`), then L868 reads `bfWebToken` from the cookie
-//! **jar** via `GetCookie("bfWebToken")` (L153-163), scoped to
-//! `https://{portal_host}/` (L144-150). WPF-observed beanfun traffic
-//! carries `bfWebToken` on one of the **later** redirect hops, not
-//! on the first 302 — scraping `Set-Cookie` header-by-header from
-//! the first hop is not sufficient.
-//!
-//! We mirror that exactly:
-//!
-//! 1. POST via the redirect-following [`BeanfunClient::http`] client.
-//! 2. `ensure_success` on the final response (after the chain settles).
-//! 3. Discard the body — WPF L874-879 further calls `GetAccounts` /
-//!    `getRemainPoint`, but we defer those to higher-level callers
-//!    (see "No `GetAccounts` / `getRemainPoint` tail" below).
-//! 4. Read `bfWebToken` from the shared [`CookieStoreMutex`] the two
-//!    reqwest clients share (see `BeanfunClient::cookie_store`),
-//!    scoped to the portal domain.
-//!
-//! This differs from an earlier draft that piggy-backed on
-//! [`super::post_return_aspx`]: that helper is TW Regular-shaped
-//! (no-redirect + header scrape) and produced `MissingWebToken`
-//! errors against live beanfun traffic because `bfWebToken` arrived
-//! only on a later hop. See 2026-04-16 Todo.md hotfix entry.
+//! The final token can arrive on a later hop (WPF L863-868). HK uses
+//! the existing redirect-following client. TW QR validates each hop
+//! against the platform's landing pages. Both read the final token from
+//! the shared jar at the regional portal root.
 //!
 //! # Intentional divergences from WPF
 //!
@@ -79,7 +53,7 @@
 use reqwest::header;
 
 use crate::core::parser::HiddenInput;
-use crate::services::beanfun::{BeanfunClient, LoginError, Session};
+use crate::services::beanfun::{BeanfunClient, LoginError, LoginRegion, Session};
 
 use super::{ensure_success, read_bfwebtoken_from_jar};
 
@@ -130,32 +104,21 @@ pub async fn login_completed(
     );
 
     let form = build_completed_form(session_key, akey);
-    let url = client.portal_url("beanfun_block/bflogin/return.aspx")?;
-    // WPF L921-922 `SetBaseHeaders(..., "https://login.beanfun.com/")`.
-    // `Url::as_str()` preserves the trailing slash that url::Url
-    // canonicalises for origin URLs, matching the WPF byte shape.
-    let login_base = client.config().endpoints.login_base.as_str().to_owned();
-
-    // WPF parity: use the redirect-following client (WPF's WebClient
-    // auto-follows because `SetBaseHeaders` did not toggle
-    // `AllowAutoRedirect = false` on L921-922). reqwest 0.12's
-    // default `RedirectPolicy::default()` follows up to 10 hops —
-    // more than enough for beanfun's observed 1-2 hop chain.
-    let resp = client
-        .http()
-        .post(url)
-        .header(header::REFERER, login_base)
-        .form(&form)
-        .send()
-        .await?;
-
-    ensure_success(&resp, "return.aspx (LoginCompleted tail)")?;
-    // Drop explicitly to drain the body + return the connection to
-    // the pool before we reach into the shared cookie jar. Not
-    // strictly required for correctness (the Response's Drop impl
-    // does the same), but makes the "jar is ready to read" intent
-    // explicit.
-    drop(resp);
+    if client.config().region == LoginRegion::TW {
+        let resp = super::return_aspx::post_portal_form(client, &form).await?;
+        super::return_aspx::follow_portal_redirects(client, resp).await?;
+    } else {
+        let url = client.portal_url("beanfun_block/bflogin/return.aspx")?;
+        let login_base = client.config().endpoints.login_base.as_str();
+        let resp = client
+            .http()
+            .post(url)
+            .header(header::REFERER, login_base)
+            .form(&form)
+            .send()
+            .await?;
+        ensure_success(&resp, "return.aspx (LoginCompleted tail)")?;
+    }
 
     let web_token = read_bfwebtoken_from_jar(client).ok_or(LoginError::MissingWebToken)?;
 
