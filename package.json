@@ -50,7 +50,7 @@
   },
   "overrides": {
     "js-beautify": {
-      "glob": "^14.0.9"
+      "glob": "^15.0.14"
     },
     "minimatch@>=9 <12": "^11.0.22"
   }
